@@ -1,7 +1,7 @@
 import type { ElectrobunConfig } from "electrobun";
 
 const config: ElectrobunConfig = {
-  main: "src/main.ts",
+  main: "src/index.ts",
   preload: "src/preload.ts",
 };
 
