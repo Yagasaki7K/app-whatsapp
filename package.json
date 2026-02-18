@@ -1,18 +1,20 @@
 {
-  "name": "app-whatsapp",
-  "version": "0.1.0",
-  "private": true,
-  "type": "module",
-  "scripts": {
-    "dev": "bunx electrobun dev",
-    "build": "bun run build:all",
-    "start": "bunx electrobun start",
-    "typecheck": "tsc --noEmit",
-    "build:all": "bunx electrobun build --platform windows-x64 --platform linux-x64 --platform linux-arm64 || bunx electrobun build --target windows-x64 --target linux-x64 --target linux-arm64"
-  },
-  "devDependencies": {
-    "electrobun": "latest",
-    "typescript": "^5.6.3",
-    "@types/bun": "latest"
-  }
+    "name": "app-whatsapp",
+    "version": "0.1.0",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "dev": "bunx electrobun dev",
+        "build": "bun run build:all",
+        "start": "bunx electrobun start",
+        "typecheck": "tsc --noEmit",
+        "build:all": "bunx electrobun build --platform windows-x64 --platform linux-x64 --platform linux-arm64 || bunx electrobun build --target windows-x64 --target linux-x64 --target linux-arm64",
+        "build:windows": "bunx electrobun build --target windows-x64",
+        "build:linux": "bunx electron build --target linux-x64"
+    },
+    "devDependencies": {
+        "electrobun": "latest",
+        "typescript": "^5.6.3",
+        "@types/bun": "latest"
+    }
 }
