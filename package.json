@@ -1,0 +1,17 @@
+{
+  "name": "app-whatsapp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bunx electrobun dev",
+    "build": "bunx electrobun build",
+    "start": "bunx electrobun start",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "electrobun": "latest",
+    "typescript": "^5.6.3",
+    "@types/bun": "latest"
+  }
+}
