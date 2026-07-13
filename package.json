@@ -5,6 +5,7 @@
     "type": "module",
     "scripts": {
         "dev": "bunx electrobun dev",
+        "vercel": "bun run build:windows",
         "build": "bun run build:windows",
         "start": "bunx electrobun start",
         "typecheck": "tsc --noEmit",
