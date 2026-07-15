@@ -7,7 +7,7 @@
       "devDependencies": {
         "@types/bun": "latest",
         "electrobun": "latest",
-        "typescript": "^5.6.3",
+        "typescript": "^5.9.3",
       },
     },
   },
