@@ -4,9 +4,12 @@ import { join } from "node:path";
 
 const packageRoot = join(import.meta.dirname, "..");
 const repoRoot = join(packageRoot, "..", "..");
-const read = (path: string) => readFileSync(join(packageRoot, path), "utf8");
+// Windows Git checkouts default to CRLF; normalize source reads so `\n`
+// patterns in this contract test remain host-agnostic.
+const normalize = (source: string) => source.replace(/\r\n/g, "\n");
+const read = (path: string) => normalize(readFileSync(join(packageRoot, path), "utf8"));
 const readTemplate = (path: string) =>
-	readFileSync(join(repoRoot, "templates", path), "utf8");
+	normalize(readFileSync(join(repoRoot, "templates", path), "utf8"));
 
 describe("exit on last window closed contract", () => {
 	it("asks the quit-requested handler to quit when the last window closes", () => {
@@ -99,8 +102,9 @@ describe("exit on last window closed contract", () => {
 		expect(rust).toContain(
 			'json_bool_field(runtime_object, "exitOnLastWindowClosed")',
 		);
-		expect(rust).toContain(
-			"exit_on_last_window_closed_from_build_config(&bundle_paths)",
+		// rustfmt may wrap the call's argument onto its own line.
+		expect(rust).toMatch(
+			/exit_on_last_window_closed_from_build_config\(\s*&bundle_paths,?\s*\)/,
 		);
 	});
 
@@ -122,7 +126,7 @@ describe("exit on last window closed contract", () => {
 		expect(zig).toContain("core.symbols.set_quit_requested_handler(quitRequestedTrampoline);");
 
 		const rust = read("sdks/rust/electrobun.rs");
-		expect(rust).toContain("QUIT_REQUESTED_STOP_EVENT_LOOP.store(");
+		expect(rust).toMatch(/QUIT_REQUESTED_STOP_EVENT_LOOP\s*\.store\(/);
 		expect(rust).toContain(
 			"(symbols.set_quit_requested_handler)(Some(quit_requested_trampoline));",
 		);

@@ -176,6 +176,15 @@ export interface ElectrobunConfig {
 			entrypoint?: string;
 
 			/**
+			 * Cottontail standard-library capabilities to ship with the app.
+			 *
+			 * Hutch scans the final tree-shaken main-process bundle for capability
+			 * usage. Entries here are additive explicit includes for dynamic or
+			 * otherwise unscannable usage.
+			 */
+			capabilities?: string[];
+
+			/**
 			 * Ship the main process as precompiled JavaScriptCore bytecode
 			 * instead of (or alongside) source. Cottontail-only.
 			 *

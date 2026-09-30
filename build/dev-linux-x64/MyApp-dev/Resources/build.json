@@ -1,1 +1,1 @@
-{"mainProcess":"cottontail","electrobunVersion":"2.0.1","runtimeVersions":{"cottontail":"0.5.0"},"defaultRenderer":"native","availableRenderers":["native"],"buildEnvironment":"dev","runtime":{}}
+{"mainProcess":"cottontail","electrobunVersion":"2.0.2","runtimeVersions":{"cottontail":"0.7.1"},"defaultRenderer":"native","availableRenderers":["native"],"buildEnvironment":"dev","runtime":{}}

@@ -300,6 +300,11 @@ pub const WebviewCallbacks = struct {
     internal_bridge: ?WebviewPostMessageHandler = null,
 };
 
+pub const AllowedProtocols = struct {
+    views: bool = true,
+    app_data: bool = false,
+};
+
 pub const WebviewOptions = struct {
     window_id: u32,
     host_webview_id: u32 = 0,
@@ -312,6 +317,7 @@ pub const WebviewOptions = struct {
     secret_key: []const u8 = "",
     preload: []const u8 = "",
     views_root: []const u8 = "",
+    allowed_protocols: AllowedProtocols = .{},
     sandbox: bool = true,
     start_transparent: bool = false,
     start_passthrough: bool = false,
@@ -810,6 +816,7 @@ pub const Core = struct {
     const GetWindowStyleFn = *const fn (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool) callconv(.c) u32;
     const CreateWindowFn = *const fn (f64, f64, f64, f64, u32, [*:0]const u8, bool, [*:0]const u8, bool, bool, bool, f64, f64, ?WindowCloseHandler, ?WindowMoveHandler, ?WindowResizeHandler, ?WindowFocusHandler, ?WindowBlurHandler, ?WindowKeyHandler, ?WindowShouldCloseHandler) callconv(.c) u32;
     const CreateWebviewFn = *const fn (u32, u32, [*:0]const u8, [*:0]const u8, f64, f64, f64, f64, bool, [*:0]const u8, ?DecideNavigationHandler, ?WebviewEventHandler, ?WebviewPostMessageHandler, ?WebviewPostMessageHandler, ?WebviewPostMessageHandler, [*:0]const u8, [*:0]const u8, [*:0]const u8, bool, bool, bool, bool) callconv(.c) u32;
+    const SetNextWebviewAllowedProtocolsFn = *const fn (bool, bool) callconv(.c) void;
     const CreateWGPUViewFn = *const fn (u32, f64, f64, f64, f64, bool, bool, bool) callconv(.c) u32;
     const SetWindowTitleFn = *const fn (u32, [*:0]const u8) callconv(.c) void;
     const MinimizeWindowFn = *const fn (u32) callconv(.c) void;
@@ -917,6 +924,7 @@ pub const Core = struct {
     const StopEventLoopFn = *const fn () callconv(.c) void;
     const WaitForShutdownCompleteFn = *const fn (c_int) callconv(.c) void;
     const ForceExitFn = *const fn (c_int) callconv(.c) void;
+    const QuitGracefullyFn = *const fn (c_int, c_int) callconv(.c) void;
     const WgpuCreateSurfaceForViewFn = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque;
     const WgpuCreateAdapterDeviceMainThreadFn = *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.c) void;
     const WgpuSurfaceConfigureMainThreadFn = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void;
@@ -930,6 +938,7 @@ pub const Core = struct {
         get_window_style: GetWindowStyleFn,
         create_window: CreateWindowFn,
         create_webview: CreateWebviewFn,
+        set_next_webview_allowed_protocols: SetNextWebviewAllowedProtocolsFn,
         create_wgpu_view: CreateWGPUViewFn,
         set_window_title: SetWindowTitleFn,
         minimize_window: MinimizeWindowFn,
@@ -1037,6 +1046,7 @@ pub const Core = struct {
         stop_event_loop: StopEventLoopFn,
         wait_for_shutdown_complete: WaitForShutdownCompleteFn,
         force_exit: ForceExitFn,
+        quit_gracefully: QuitGracefullyFn,
         wgpu_create_surface_for_view: WgpuCreateSurfaceForViewFn,
         wgpu_create_adapter_device_main_thread: WgpuCreateAdapterDeviceMainThreadFn,
         wgpu_surface_configure_main_thread: WgpuSurfaceConfigureMainThreadFn,
@@ -1069,6 +1079,7 @@ pub const Core = struct {
                 .get_window_style = lib.lookup(GetWindowStyleFn, "getWindowStyle") orelse return error.MissingCoreSymbol,
                 .create_window = lib.lookup(CreateWindowFn, "createWindow") orelse return error.MissingCoreSymbol,
                 .create_webview = lib.lookup(CreateWebviewFn, "createWebview") orelse return error.MissingCoreSymbol,
+                .set_next_webview_allowed_protocols = lib.lookup(SetNextWebviewAllowedProtocolsFn, "setNextWebviewAllowedProtocols") orelse return error.MissingCoreSymbol,
                 .create_wgpu_view = lib.lookup(CreateWGPUViewFn, "createWGPUView") orelse return error.MissingCoreSymbol,
                 .set_window_title = lib.lookup(SetWindowTitleFn, "setWindowTitle") orelse return error.MissingCoreSymbol,
                 .minimize_window = lib.lookup(MinimizeWindowFn, "minimizeWindow") orelse return error.MissingCoreSymbol,
@@ -1176,6 +1187,7 @@ pub const Core = struct {
                 .stop_event_loop = lib.lookup(StopEventLoopFn, "stopEventLoop") orelse return error.MissingCoreSymbol,
                 .wait_for_shutdown_complete = lib.lookup(WaitForShutdownCompleteFn, "waitForShutdownComplete") orelse return error.MissingCoreSymbol,
                 .force_exit = lib.lookup(ForceExitFn, "forceExit") orelse return error.MissingCoreSymbol,
+                .quit_gracefully = lib.lookup(QuitGracefullyFn, "quitGracefully") orelse return error.MissingCoreSymbol,
                 .wgpu_create_surface_for_view = lib.lookup(WgpuCreateSurfaceForViewFn, "wgpuCreateSurfaceForView") orelse return error.MissingCoreSymbol,
                 .wgpu_create_adapter_device_main_thread = lib.lookup(WgpuCreateAdapterDeviceMainThreadFn, "wgpuCreateAdapterDeviceMainThread") orelse return error.MissingCoreSymbol,
                 .wgpu_surface_configure_main_thread = lib.lookup(WgpuSurfaceConfigureMainThreadFn, "wgpuSurfaceConfigureMainThread") orelse return error.MissingCoreSymbol,
@@ -1458,6 +1470,11 @@ pub const Core = struct {
         defer self.allocator.free(preload_z);
         const views_root_z = try self.dupeZ(options.views_root);
         defer self.allocator.free(views_root_z);
+
+        self.symbols.set_next_webview_allowed_protocols(
+            options.allowed_protocols.views,
+            options.allowed_protocols.app_data,
+        );
 
         const webview_id = self.symbols.create_webview(
             options.window_id,
@@ -2103,8 +2120,9 @@ pub const Core = struct {
     }
 
     pub fn quitGracefully(self: *Core, code: c_int) noreturn {
-        self.stopEventLoop() catch {};
-        self.waitForShutdownComplete(5000) catch {};
+        // Core records the code before stopping the loop so the main thread,
+        // which exits as soon as the loop returns, reports it too.
+        self.symbols.quit_gracefully(code, 5000);
         self.forceExit(code);
     }
 
