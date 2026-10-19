@@ -1,4 +1,4 @@
 schema=1
-electrobun=2.0.2
+electrobun=2.0.4
 target=linux-x64
-source-manifest-sha256=be591a1b41a0dfdc4370bf0c14310efabb30d899e1b9347ec9869e01eba906ad
+source-manifest-sha256=b49ade16832fe4ea8e15756c96f7d7a54f0c2b6c4af5d4c165e7a7eaa9615629
