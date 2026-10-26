@@ -21,9 +21,9 @@ function main() {
   let identifier = "";
   let name = "";
   try {
-    const pathToLauncherBin2 = process.argv0;
-    const pathToBinDir2 = dirname(pathToLauncherBin2);
-    const versionJsonPath = join(pathToBinDir2, "..", "Resources", "version.json");
+    const pathToLauncherBin = process.argv0;
+    const pathToBinDir = dirname(pathToLauncherBin);
+    const versionJsonPath = join(pathToBinDir, "..", "Resources", "version.json");
     if (existsSync(versionJsonPath)) {
       const versionInfo = JSON.parse(readFileSync(versionJsonPath, "utf8"));
       if (versionInfo.identifier) {
@@ -47,7 +47,7 @@ function main() {
       join(pathToMacOS, "libcef.so"),
       join(pathToMacOS, "libvk_swiftshader.so")
     ];
-    const existingCefLibs = cefLibs.filter((lib2) => existsSync(lib2));
+    const existingCefLibs = cefLibs.filter((lib) => existsSync(lib));
     if (existingCefLibs.length > 0 && !process.env["LD_PRELOAD"]) {
       console.error(`[LAUNCHER] ERROR: CEF libraries found but LD_PRELOAD not set!`);
       console.error(`[LAUNCHER] Please run through the wrapper script: ./run.sh`);
