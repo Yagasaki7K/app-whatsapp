@@ -4,7 +4,8 @@ use std::mem;
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::Mutex;
 
 pub const INSTALL_ROOT_NAME_ENVIRONMENT_VARIABLE: &str = "ELECTROBUN_INSTALL_ROOT_NAME";
 
@@ -648,6 +649,1189 @@ pub fn exit_on_last_window_closed_from_build_config(bundle_paths: &BundlePaths) 
     json_bool_field(runtime_object, "exitOnLastWindowClosed").unwrap_or(true)
 }
 
+pub const DEFAULT_INSIGHTS_API_URL: &str = "https://api.electrobun.dev";
+
+/// App-scoped installation identity shared by managed updates and Insights.
+/// Configuring this local identity never enables analytics or starts a session.
+#[derive(Clone, Debug, Default)]
+pub struct InstallationConfig {
+    /// Optional managed-service app ID used to migrate an older Insights identity.
+    pub app_id: Option<String>,
+    /// Use the same directory as Insights to preserve existing installation IDs.
+    pub storage_path: String,
+}
+
+impl InstallationConfig {
+    fn to_json(&self) -> String {
+        let mut json = format!("{{\"storagePath\":{}", json_string_literal(&self.storage_path));
+        if let Some(app_id) = &self.app_id {
+            json.push_str(&format!(",\"appId\":{}", json_string_literal(app_id)));
+        }
+        json.push('}');
+        json
+    }
+}
+
+/// Resolves the app's shared identity, with or without managed services.
+/// The Insights collection preference does not affect installation identity.
+pub fn installation_config_from_bundle(bundle_paths: &BundlePaths) -> Option<InstallationConfig> {
+    let build_json = fs::read_to_string(bundle_paths.resources_dir.join("build.json")).ok()?;
+    let version_json = fs::read_to_string(bundle_paths.resources_dir.join("version.json")).ok()?;
+    let app_info = insights_app_info_from_json(&version_json)?;
+    let storage_path = PathBuf::from(Paths::resolve(&app_info).ok()?.user_data)
+        .join("insights")
+        .to_string_lossy()
+        .into_owned();
+    installation_config_from_json(&build_json, &version_json, storage_path)
+}
+
+fn installation_config_from_json(
+    build_json: &str,
+    version_json: &str,
+    storage_path: String,
+) -> Option<InstallationConfig> {
+    insights_json_object_fields(build_json)?;
+    insights_json_object_fields(version_json)?;
+    let mut app_id: Option<String> = None;
+    for (source, key) in [
+        (build_json, "insights"),
+        (build_json, "managed"),
+        (version_json, "managed"),
+    ] {
+        if let Some(settings) = insights_json_field(source, key) {
+            // Optional settings may be null when the corresponding service is off.
+            if settings == "null" {
+                continue;
+            }
+            let candidate = insights_json_string(settings, "appId")?;
+            if candidate.is_empty()
+                || app_id.as_ref().is_some_and(|existing| existing != &candidate)
+            {
+                return None;
+            }
+            app_id = Some(candidate);
+        }
+    }
+    Some(InstallationConfig {
+        app_id,
+        storage_path,
+    })
+}
+
+/// Native Electrobun Insights configuration. Network requests and the bounded
+/// offline queue are owned by the core, independently of the update mechanism.
+#[derive(Clone, Debug)]
+pub struct InsightsConfig {
+    pub app_id: String,
+    /// Defaults to Electrobun Insights; override only for local or staging services.
+    pub api_url: String,
+    /// Parent directory for app-scoped identity and queued events.
+    pub storage_path: String,
+    /// Initial collection preference, disabled unless explicitly enabled.
+    /// The native core preserves a user's later runtime choice across launches.
+    pub enabled: bool,
+    pub version: String,
+    pub build_hash: String,
+    pub channel: String,
+    pub distribution: String,
+    pub update_authority: String,
+    pub platform: String,
+    pub arch: String,
+}
+
+impl Default for InsightsConfig {
+    fn default() -> Self {
+        Self {
+            app_id: String::new(),
+            api_url: DEFAULT_INSIGHTS_API_URL.into(),
+            storage_path: String::new(),
+            enabled: false,
+            version: "0.0.0".into(),
+            build_hash: String::new(),
+            channel: "dev".into(),
+            distribution: "direct".into(),
+            update_authority: "direct".into(),
+            platform: if cfg!(target_os = "macos") {
+                "macos"
+            } else if cfg!(target_os = "windows") {
+                "win"
+            } else {
+                std::env::consts::OS
+            }
+            .into(),
+            arch: match std::env::consts::ARCH {
+                "aarch64" => "arm64",
+                "x86_64" => "x64",
+                arch => arch,
+            }
+            .into(),
+        }
+    }
+}
+
+impl InsightsConfig {
+    fn to_json(&self) -> String {
+        let fields = [
+            ("appId", &self.app_id),
+            ("apiUrl", &self.api_url),
+            ("storagePath", &self.storage_path),
+            ("version", &self.version),
+            ("buildHash", &self.build_hash),
+            ("channel", &self.channel),
+            ("distribution", &self.distribution),
+            ("updateAuthority", &self.update_authority),
+            ("platform", &self.platform),
+            ("arch", &self.arch),
+        ];
+        let mut json = format!("{{\"enabled\":{}", self.enabled);
+        for (name, value) in fields {
+            json.push_str(&format!(",\"{name}\":{}", json_string_literal(value)));
+        }
+        json.push('}');
+        json
+    }
+}
+
+/// Missing or malformed configuration leaves telemetry off. Every channel
+/// defaults to disabled unless `insights.enabled: true` is explicitly supplied.
+pub fn insights_config_from_bundle(bundle_paths: &BundlePaths) -> Option<InsightsConfig> {
+    let build_json = fs::read_to_string(bundle_paths.resources_dir.join("build.json")).ok()?;
+    let version_json = fs::read_to_string(bundle_paths.resources_dir.join("version.json")).ok()?;
+    let app_info = insights_app_info_from_json(&version_json)?;
+    let storage_path = PathBuf::from(Paths::resolve(&app_info).ok()?.user_data)
+        .join("insights")
+        .to_string_lossy()
+        .into_owned();
+    insights_config_from_json(&build_json, &version_json, storage_path)
+}
+
+fn insights_app_info_from_json(version_json: &str) -> Option<AppInfo> {
+    let identifier = insights_json_string(version_json, "identifier")?;
+    if identifier.is_empty() {
+        return None;
+    }
+    Some(AppInfo {
+        identifier,
+        name: insights_json_string(version_json, "name").unwrap_or_else(|| "Electrobun".into()),
+        channel: insights_json_string(version_json, "channel").unwrap_or_else(|| "dev".into()),
+    })
+}
+
+fn insights_config_from_json(
+    build_json: &str,
+    version_json: &str,
+    storage_path: String,
+) -> Option<InsightsConfig> {
+    let insights = insights_json_field(build_json, "insights")?;
+    let app_id = insights_json_string(insights, "appId")?;
+    let api_url = match insights_json_field(insights, "apiUrl") {
+        None => DEFAULT_INSIGHTS_API_URL.into(),
+        Some(value) => insights_decode_string(value)?,
+    };
+    if app_id.is_empty() || api_url.is_empty() {
+        return None;
+    }
+    // Also validate version.json even when all optional fields are absent.
+    insights_json_object_fields(version_json)?;
+    let channel = insights_json_string(version_json, "channel").unwrap_or_else(|| "dev".into());
+    let enabled = match insights_json_field(insights, "enabled") {
+        Some("true") => true,
+        Some("false") => false,
+        None => false,
+        _ => return None,
+    };
+    let update_authority = insights_json_string(version_json, "updateAuthority")
+        .or_else(|| insights_json_string(build_json, "updateAuthority"))
+        .unwrap_or_else(|| "direct".into());
+    if !matches!(update_authority.as_str(), "direct" | "external" | "none") {
+        return None;
+    }
+    Some(InsightsConfig {
+        app_id,
+        api_url,
+        storage_path,
+        enabled,
+        channel,
+        update_authority,
+        version: insights_json_string(version_json, "version").unwrap_or_else(|| "0.0.0".into()),
+        build_hash: insights_json_string(version_json, "hash").unwrap_or_default(),
+        distribution: insights_json_string(version_json, "distribution")
+            .or_else(|| insights_json_string(build_json, "distribution"))
+            .unwrap_or_else(|| "direct".into()),
+        ..InsightsConfig::default()
+    })
+}
+
+// These readers deliberately inspect only direct object members. The older
+// general SDK helpers search strings by key, which could enable collection
+// from a nested `insights` example or read a nested `enabled` flag by mistake.
+fn insights_json_field<'a>(source: &'a str, key: &str) -> Option<&'a str> {
+    insights_json_object_fields(source)?
+        .into_iter()
+        .find_map(|(name, value)| if name == key { Some(value) } else { None })
+}
+
+fn insights_json_string(source: &str, key: &str) -> Option<String> {
+    insights_decode_string(insights_json_field(source, key)?)
+}
+
+fn insights_json_object_fields(source: &str) -> Option<Vec<(String, &str)>> {
+    let source = source.trim();
+    // Validate the complete object, including trailing members and values.
+    if !source.starts_with('{') || insights_json_value_end(source, 0, 0)? != source.len() {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut offset = 1;
+    loop {
+        offset = insights_skip_space(source, offset);
+        if source.as_bytes().get(offset) == Some(&b'}') {
+            return Some(fields);
+        }
+        let end = insights_json_string_end(source, offset)?;
+        let key = insights_decode_string(&source[offset..end])?;
+        if fields.iter().any(|(name, _)| name == &key) {
+            return None;
+        }
+        offset = insights_skip_space(source, end) + 1; // Validated colon.
+        offset = insights_skip_space(source, offset);
+        let end = insights_json_value_end(source, offset, 0)?;
+        fields.push((key, &source[offset..end]));
+        offset = insights_skip_space(source, end);
+        if source.as_bytes().get(offset) == Some(&b'}') {
+            return Some(fields);
+        }
+        offset += 1; // Validated comma.
+    }
+}
+
+fn insights_skip_space(source: &str, mut offset: usize) -> usize {
+    while matches!(
+        source.as_bytes().get(offset),
+        Some(b' ' | b'\t' | b'\r' | b'\n')
+    ) {
+        offset += 1;
+    }
+    offset
+}
+
+fn insights_json_string_end(source: &str, start: usize) -> Option<usize> {
+    if source.as_bytes().get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut offset = start + 1;
+    while let Some(&byte) = source.as_bytes().get(offset) {
+        match byte {
+            b'"' => {
+                let end = offset + 1;
+                insights_decode_string(&source[start..end])?;
+                return Some(end);
+            }
+            b'\\' => {
+                offset += 1;
+                source.as_bytes().get(offset)?;
+            }
+            0..=31 => return None,
+            _ => {}
+        }
+        offset += 1;
+    }
+    None
+}
+
+fn insights_decode_string(source: &str) -> Option<String> {
+    let mut chars = source.strip_prefix('"')?.strip_suffix('"')?.chars();
+    let mut result = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' | '\u{0000}'..='\u{001f}' => return None,
+            '\\' => result.push(match chars.next()? {
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                'b' => '\u{0008}',
+                'f' => '\u{000c}',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'u' => {
+                    let mut code = 0u32;
+                    for _ in 0..4 {
+                        code = code * 16 + chars.next()?.to_digit(16)?;
+                    }
+                    if (0xd800..=0xdbff).contains(&code) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let mut low = 0u32;
+                        for _ in 0..4 {
+                            low = low * 16 + chars.next()?.to_digit(16)?;
+                        }
+                        if !(0xdc00..=0xdfff).contains(&low) {
+                            return None;
+                        }
+                        code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+                    }
+                    char::from_u32(code)?
+                }
+                _ => return None,
+            }),
+            _ => result.push(ch),
+        }
+    }
+    Some(result)
+}
+
+fn insights_json_value_end(source: &str, start: usize, depth: usize) -> Option<usize> {
+    if depth > 64 {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    match *bytes.get(start)? {
+        b'"' => insights_json_string_end(source, start),
+        b'{' | b'[' => {
+            let object = bytes[start] == b'{';
+            let close = if object { b'}' } else { b']' };
+            let mut offset = insights_skip_space(source, start + 1);
+            if bytes.get(offset) == Some(&close) {
+                return Some(offset + 1);
+            }
+            loop {
+                if object {
+                    offset = insights_skip_space(source, insights_json_string_end(source, offset)?);
+                    if bytes.get(offset) != Some(&b':') {
+                        return None;
+                    }
+                    offset = insights_skip_space(source, offset + 1);
+                }
+                offset = insights_skip_space(
+                    source,
+                    insights_json_value_end(source, offset, depth + 1)?,
+                );
+                if bytes.get(offset) == Some(&close) {
+                    return Some(offset + 1);
+                }
+                if bytes.get(offset) != Some(&b',') {
+                    return None;
+                }
+                offset = insights_skip_space(source, offset + 1);
+            }
+        }
+        b't' if source[start..].starts_with("true") => Some(start + 4),
+        b'f' if source[start..].starts_with("false") => Some(start + 5),
+        b'n' if source[start..].starts_with("null") => Some(start + 4),
+        b'-' | b'0'..=b'9' => {
+            let mut offset = start;
+            if bytes.get(offset) == Some(&b'-') {
+                offset += 1;
+            }
+            match bytes.get(offset) {
+                Some(b'0') => offset += 1,
+                Some(b'1'..=b'9') => {
+                    offset += 1;
+                    while matches!(bytes.get(offset), Some(b'0'..=b'9')) {
+                        offset += 1;
+                    }
+                }
+                _ => return None,
+            }
+            if bytes.get(offset) == Some(&b'.') {
+                offset += 1;
+                let digit_start = offset;
+                while matches!(bytes.get(offset), Some(b'0'..=b'9')) {
+                    offset += 1;
+                }
+                if digit_start == offset {
+                    return None;
+                }
+            }
+            if matches!(bytes.get(offset), Some(b'e' | b'E')) {
+                offset += 1;
+                if matches!(bytes.get(offset), Some(b'+' | b'-')) {
+                    offset += 1;
+                }
+                let digit_start = offset;
+                while matches!(bytes.get(offset), Some(b'0'..=b'9')) {
+                    offset += 1;
+                }
+                if digit_start == offset {
+                    return None;
+                }
+            }
+            Some(offset)
+        }
+        _ => None,
+    }
+}
+
+/// Updater failures are reported explicitly, including cores predating this API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdaterError {
+    Unavailable(String),
+    InvalidConfiguration(String),
+    InvalidResponse(String),
+    CoreFailure(String),
+    Rejected {
+        operation_id: Option<String>,
+        message: String,
+    },
+}
+
+impl std::fmt::Display for UpdaterError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(message) => write!(formatter, "updater unavailable: {message}"),
+            Self::InvalidConfiguration(message) => {
+                write!(formatter, "invalid updater configuration: {message}")
+            }
+            Self::InvalidResponse(message) => {
+                write!(formatter, "invalid updater response: {message}")
+            }
+            Self::CoreFailure(message) => write!(formatter, "updater failed: {message}"),
+            Self::Rejected { message, .. } => {
+                write!(formatter, "updater request rejected: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for UpdaterError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdaterManagedInfo {
+    pub app_id: String,
+    pub api_url: Option<String>,
+    pub base_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalUpdateInfo {
+    pub version: String,
+    pub hash: String,
+    pub base_url: String,
+    pub channel: String,
+    pub name: String,
+    pub display_name: Option<String>,
+    pub identifier: String,
+    pub managed: Option<UpdaterManagedInfo>,
+    pub update_authority: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub hash: String,
+    pub update_available: bool,
+    pub update_ready: bool,
+    pub error: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdaterOperationState {
+    Idle,
+    Queued,
+    Running,
+    AwaitingApproval,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdaterApproval {
+    pub id: String,
+    pub prepared_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdaterOperation {
+    pub operation_id: String,
+    pub operation: String,
+    pub state: UpdaterOperationState,
+    pub error: Option<String>,
+    pub update_info: Option<UpdateInfo>,
+}
+
+/// A snapshot of core-owned update work. Approval alone does not mean that the
+/// application can quit: wait for `quit_ready` before normal event-loop teardown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdaterState {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub operation_id: Option<String>,
+    pub operation: Option<String>,
+    pub operation_state: UpdaterOperationState,
+    pub local_info: LocalUpdateInfo,
+    pub update_info: UpdateInfo,
+    pub approval: Option<UpdaterApproval>,
+    pub quit_ready: bool,
+    pub channel_root: String,
+    /// Bounded terminal operation history retained by the core.
+    pub operations: Vec<UpdaterOperation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdaterRequestResult {
+    pub schema_version: u32,
+    pub accepted: bool,
+    pub operation_id: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdateStatusDetails {
+    pub from_hash: Option<String>,
+    pub to_hash: Option<String>,
+    pub current_hash: Option<String>,
+    pub latest_hash: Option<String>,
+    pub patch_number: Option<u64>,
+    pub total_patches_applied: Option<u64>,
+    pub progress: Option<f64>,
+    pub bytes_downloaded: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub used_patch_path: Option<bool>,
+    pub error_message: Option<String>,
+    pub url: Option<String>,
+    pub zstd_path: Option<String>,
+    pub exit_code: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdaterEvent {
+    pub sequence: u64,
+    pub operation_id: Option<String>,
+    /// Uses the same status names as the JavaScript updater.
+    pub status: String,
+    pub message: String,
+    pub timestamp: i64,
+    pub details: Option<UpdateStatusDetails>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdaterEvents {
+    pub schema_version: u32,
+    pub entries: Vec<UpdaterEvent>,
+    pub next_sequence: u64,
+    pub oldest_sequence: u64,
+    /// True when the caller's cursor predates the bounded event buffer.
+    pub overflow: bool,
+}
+
+// The SDK remains a standalone, dependency-free Rust source file. These typed
+// readers reuse the strict JSON tokenizer used for bundled service settings.
+struct UpdaterJson<'a>(Vec<(String, &'a str)>);
+
+impl<'a> UpdaterJson<'a> {
+    fn new(source: &'a str) -> Result<Self, UpdaterError> {
+        insights_json_object_fields(source)
+            .map(Self)
+            .ok_or_else(|| UpdaterError::InvalidResponse("expected a valid JSON object".into()))
+    }
+
+    fn get(&self, key: &str) -> Option<&'a str> {
+        self.0
+            .iter()
+            .find_map(|(name, value)| (name == key).then_some(*value))
+    }
+
+    fn required(&self, key: &str) -> Result<&'a str, UpdaterError> {
+        self.get(key).ok_or_else(|| Self::invalid(key))
+    }
+
+    fn invalid(key: &str) -> UpdaterError {
+        UpdaterError::InvalidResponse(format!("missing or invalid {key}"))
+    }
+
+    fn string(&self, key: &str) -> Result<String, UpdaterError> {
+        insights_decode_string(self.required(key)?).ok_or_else(|| Self::invalid(key))
+    }
+
+    fn optional_string(&self, key: &str) -> Result<Option<String>, UpdaterError> {
+        self.optional(key, |source| {
+            insights_decode_string(source).ok_or_else(|| Self::invalid(key))
+        })
+    }
+
+    fn nullable_string(&self, key: &str) -> Result<Option<String>, UpdaterError> {
+        self.required(key)?;
+        self.optional_string(key)
+    }
+
+    fn nullable<T>(
+        &self,
+        key: &str,
+        parse: impl FnOnce(&'a str) -> Result<T, UpdaterError>,
+    ) -> Result<Option<T>, UpdaterError> {
+        self.required(key)?;
+        self.optional(key, parse)
+    }
+
+    fn boolean(&self, key: &str) -> Result<bool, UpdaterError> {
+        match self.required(key)? {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(Self::invalid(key)),
+        }
+    }
+
+    fn number<T: std::str::FromStr>(&self, key: &str) -> Result<T, UpdaterError> {
+        self.required(key)?.parse().map_err(|_| Self::invalid(key))
+    }
+
+    fn optional_number<T: std::str::FromStr>(&self, key: &str) -> Result<Option<T>, UpdaterError> {
+        self.optional(key, |source| source.parse().map_err(|_| Self::invalid(key)))
+    }
+
+    fn optional<T>(
+        &self,
+        key: &str,
+        parse: impl FnOnce(&'a str) -> Result<T, UpdaterError>,
+    ) -> Result<Option<T>, UpdaterError> {
+        match self.get(key) {
+            None | Some("null") => Ok(None),
+            Some(source) => parse(source).map(Some),
+        }
+    }
+
+    fn schema(&self) -> Result<u32, UpdaterError> {
+        match self.number::<u32>("schemaVersion")? {
+            1 => Ok(1),
+            version => Err(UpdaterError::InvalidResponse(format!(
+                "unsupported schemaVersion {version}"
+            ))),
+        }
+    }
+
+    fn array<T>(
+        &self,
+        key: &str,
+        parse: impl Fn(&str) -> Result<T, UpdaterError>,
+    ) -> Result<Vec<T>, UpdaterError> {
+        let source = self.required(key)?;
+        if !source.starts_with('[') {
+            return Err(Self::invalid(key));
+        }
+        let mut values = Vec::new();
+        let mut offset = 1;
+        loop {
+            offset = insights_skip_space(source, offset);
+            if source.as_bytes().get(offset) == Some(&b']') {
+                return Ok(values);
+            }
+            let end =
+                insights_json_value_end(source, offset, 0).ok_or_else(|| Self::invalid(key))?;
+            values.push(parse(&source[offset..end])?);
+            offset = insights_skip_space(source, end);
+            if source.as_bytes().get(offset) == Some(&b',') {
+                offset += 1;
+            }
+        }
+    }
+}
+
+impl LocalUpdateInfo {
+    fn from_json(source: &str) -> Result<Self, UpdaterError> {
+        let json = UpdaterJson::new(source)?;
+        Ok(Self {
+            version: json.string("version")?,
+            hash: json.string("hash")?,
+            base_url: json.string("baseUrl")?,
+            channel: json.string("channel")?,
+            name: json.string("name")?,
+            display_name: json.optional_string("displayName")?,
+            identifier: json.string("identifier")?,
+            managed: json.optional("managed", |source| {
+                let managed = UpdaterJson::new(source)?;
+                Ok(UpdaterManagedInfo {
+                    app_id: managed.string("appId")?,
+                    api_url: managed.optional_string("apiUrl")?,
+                    base_url: managed.optional_string("baseUrl")?,
+                })
+            })?,
+            update_authority: json.optional_string("updateAuthority")?,
+        })
+    }
+}
+
+impl UpdateInfo {
+    fn from_json(source: &str) -> Result<Self, UpdaterError> {
+        let json = UpdaterJson::new(source)?;
+        Ok(Self {
+            version: json.string("version")?,
+            hash: json.string("hash")?,
+            update_available: json.boolean("updateAvailable")?,
+            update_ready: json.boolean("updateReady")?,
+            error: json.string("error")?,
+        })
+    }
+}
+
+impl UpdaterOperationState {
+    fn parse(state: &str) -> Result<Self, UpdaterError> {
+        match state {
+            "idle" => Ok(Self::Idle),
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "awaitingApproval" => Ok(Self::AwaitingApproval),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => Err(UpdaterError::InvalidResponse(format!(
+                "unknown operation state {state}"
+            ))),
+        }
+    }
+}
+
+impl UpdaterState {
+    fn from_json(source: &str) -> Result<Self, UpdaterError> {
+        let json = UpdaterJson::new(source)?;
+        Ok(Self {
+            schema_version: json.schema()?,
+            revision: json.number("revision")?,
+            operation_id: json.nullable_string("operationId")?,
+            operation: json.nullable_string("operation")?,
+            operation_state: UpdaterOperationState::parse(&json.string("operationState")?)?,
+            local_info: LocalUpdateInfo::from_json(json.required("localInfo")?)?,
+            update_info: UpdateInfo::from_json(json.required("updateInfo")?)?,
+            approval: json.nullable("approval", |source| {
+                let approval = UpdaterJson::new(source)?;
+                Ok(UpdaterApproval {
+                    id: approval.string("id")?,
+                    prepared_hash: approval.string("preparedHash")?,
+                })
+            })?,
+            quit_ready: json.boolean("quitReady")?,
+            channel_root: json.string("channelRoot")?,
+            operations: json.array("operations", |source| {
+                let operation = UpdaterJson::new(source)?;
+                Ok(UpdaterOperation {
+                    operation_id: operation.string("operationId")?,
+                    operation: operation.string("operation")?,
+                    state: UpdaterOperationState::parse(&operation.string("state")?)?,
+                    error: operation.nullable_string("error")?,
+                    update_info: operation.nullable("updateInfo", UpdateInfo::from_json)?,
+                })
+            })?,
+        })
+    }
+}
+
+impl UpdaterRequestResult {
+    fn from_json(source: &str) -> Result<Self, UpdaterError> {
+        let json = UpdaterJson::new(source)?;
+        let result = Self {
+            schema_version: json.schema()?,
+            accepted: json.boolean("accepted")?,
+            operation_id: json.nullable_string("operationId")?,
+            error: json.nullable_string("error")?,
+        };
+        if !result.accepted {
+            return Err(UpdaterError::Rejected {
+                operation_id: result.operation_id,
+                message: result
+                    .error
+                    .unwrap_or_else(|| "core rejected the request".into()),
+            });
+        }
+        if result.operation_id.as_deref().is_none_or(str::is_empty) || result.error.is_some() {
+            return Err(UpdaterError::InvalidResponse(
+                "accepted request has no operation ID or contains an error".into(),
+            ));
+        }
+        Ok(result)
+    }
+}
+
+impl UpdateStatusDetails {
+    fn from_json(source: &str) -> Result<Self, UpdaterError> {
+        let json = UpdaterJson::new(source)?;
+        let progress: Option<f64> = json.optional_number("progress")?;
+        if progress.is_some_and(|value| !value.is_finite()) {
+            return Err(UpdaterJson::invalid("progress"));
+        }
+        Ok(Self {
+            from_hash: json.optional_string("fromHash")?,
+            to_hash: json.optional_string("toHash")?,
+            current_hash: json.optional_string("currentHash")?,
+            latest_hash: json.optional_string("latestHash")?,
+            patch_number: json.optional_number("patchNumber")?,
+            total_patches_applied: json.optional_number("totalPatchesApplied")?,
+            progress,
+            bytes_downloaded: json.optional_number("bytesDownloaded")?,
+            total_bytes: json.optional_number("totalBytes")?,
+            used_patch_path: json.optional("usedPatchPath", |source| match source {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                _ => Err(UpdaterJson::invalid("usedPatchPath")),
+            })?,
+            error_message: json.optional_string("errorMessage")?,
+            url: json.optional_string("url")?,
+            zstd_path: json.optional_string("zstdPath")?,
+            exit_code: json.optional_number("exitCode")?,
+        })
+    }
+}
+
+impl UpdaterEvents {
+    fn from_json(source: &str) -> Result<Self, UpdaterError> {
+        let json = UpdaterJson::new(source)?;
+        Ok(Self {
+            schema_version: json.schema()?,
+            next_sequence: json.number("nextSequence")?,
+            oldest_sequence: json.number("oldestSequence")?,
+            overflow: json.boolean("overflow")?,
+            entries: json.array("entries", |source| {
+                let event = UpdaterJson::new(source)?;
+                Ok(UpdaterEvent {
+                    sequence: event.number("sequence")?,
+                    operation_id: event.optional_string("operationId")?,
+                    status: event.string("status")?,
+                    message: event.string("message")?,
+                    timestamp: event.number("timestamp")?,
+                    details: event.optional("details", UpdateStatusDetails::from_json)?,
+                })
+            })?,
+        })
+    }
+}
+
+enum UpdaterRequest<'a> {
+    Check,
+    Download,
+    RequestApply,
+    ApproveApply {
+        operation_id: &'a str,
+        approval_id: &'a str,
+        approved: bool,
+    },
+    Reconcile,
+    Cancel {
+        operation_id: &'a str,
+    },
+}
+
+impl UpdaterRequest<'_> {
+    fn to_json(&self) -> String {
+        match self {
+            Self::ApproveApply { operation_id, approval_id, approved } => format!(
+                "{{\"schemaVersion\":1,\"action\":\"approveApply\",\"operationId\":{},\"approvalId\":{},\"approved\":{approved}}}",
+                json_string_literal(operation_id), json_string_literal(approval_id),
+            ),
+            Self::Cancel { operation_id } => format!(
+                "{{\"schemaVersion\":1,\"action\":\"cancel\",\"operationId\":{}}}", json_string_literal(operation_id),
+            ),
+            action => {
+                let name = match action {
+                    Self::Check => "check",
+                    Self::Download => "download",
+                    Self::RequestApply => "requestApply",
+                    Self::Reconcile => "reconcile",
+                    _ => unreachable!(),
+                };
+                format!("{{\"schemaVersion\":1,\"action\":\"{name}\"}}")
+            }
+        }
+    }
+}
+
+type UpdaterConfigureFn = unsafe extern "C" fn(*const c_char) -> bool;
+type UpdaterRequestFn = unsafe extern "C" fn(*const c_char) -> *mut c_char;
+type UpdaterGetStateFn = unsafe extern "C" fn() -> *mut c_char;
+type UpdaterGetEventsFn = unsafe extern "C" fn(u64, u32) -> *mut c_char;
+type UpdaterShutdownFn = unsafe extern "C" fn();
+
+#[derive(Default)]
+struct UpdaterSymbols {
+    configure: Option<UpdaterConfigureFn>,
+    request: Option<UpdaterRequestFn>,
+    get_state: Option<UpdaterGetStateFn>,
+    get_events: Option<UpdaterGetEventsFn>,
+    shutdown: Option<UpdaterShutdownFn>,
+}
+
+impl UpdaterSymbols {
+    fn load(lib: &dynlib::DynamicLibrary) -> Self {
+        Self {
+            configure: lib.symbol("updaterConfigure").ok(),
+            request: lib.symbol("updaterRequest").ok(),
+            get_state: lib.symbol("updaterGetState").ok(),
+            get_events: lib.symbol("updaterGetEvents").ok(),
+            shutdown: lib.symbol("updaterShutdown").ok(),
+        }
+    }
+
+    fn available(&self) -> Result<(), UpdaterError> {
+        for (present, name) in [
+            (self.configure.is_some(), "updaterConfigure"),
+            (self.request.is_some(), "updaterRequest"),
+            (self.get_state.is_some(), "updaterGetState"),
+            (self.get_events.is_some(), "updaterGetEvents"),
+            (self.shutdown.is_some(), "updaterShutdown"),
+        ] {
+            if !present {
+                return Err(UpdaterError::Unavailable(format!(
+                    "loaded core is missing {name}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct UpdaterLifecycle {
+    bundle_paths: BundlePaths,
+    configured: bool,
+}
+
+struct UpdaterBinding {
+    symbols: UpdaterSymbols,
+    // Serializes lazy configuration, API calls and shutdown. The core owns the
+    // asynchronous worker; this mutex never waits for operation completion.
+    lifecycle: Mutex<UpdaterLifecycle>,
+}
+
+impl UpdaterBinding {
+    fn new(symbols: UpdaterSymbols, paths: &BundlePaths) -> Self {
+        Self {
+            symbols,
+            lifecycle: Mutex::new(UpdaterLifecycle {
+                bundle_paths: BundlePaths {
+                    exe_dir: paths.exe_dir.clone(),
+                    resources_dir: paths.resources_dir.clone(),
+                },
+                configured: false,
+            }),
+        }
+    }
+
+    fn configuration_json(paths: &BundlePaths) -> Result<CString, UpdaterError> {
+        let exe_dir = paths
+            .exe_dir
+            .to_str()
+            .ok_or_else(|| UpdaterError::InvalidConfiguration("exeDir is not UTF-8".into()))?;
+        let resources_dir = paths.resources_dir.to_str().ok_or_else(|| {
+            UpdaterError::InvalidConfiguration("resourcesDir is not UTF-8".into())
+        })?;
+        let json = format!(
+            "{{\"schemaVersion\":1,\"exeDir\":{},\"resourcesDir\":{}}}",
+            json_string_literal(exe_dir),
+            json_string_literal(resources_dir)
+        );
+        CString::new(json).map_err(|error| UpdaterError::InvalidConfiguration(error.to_string()))
+    }
+
+    fn configure_locked(
+        &self,
+        lifecycle: &mut UpdaterLifecycle,
+        paths: &BundlePaths,
+        last_error: LastErrorFn,
+    ) -> Result<(), UpdaterError> {
+        self.symbols.available()?;
+        let json = Self::configuration_json(paths)?;
+        if !unsafe { (self.symbols.configure.unwrap())(json.as_ptr()) } {
+            return Err(Self::core_error(last_error, "updater configuration failed"));
+        }
+        lifecycle.bundle_paths = BundlePaths {
+            exe_dir: paths.exe_dir.clone(),
+            resources_dir: paths.resources_dir.clone(),
+        };
+        lifecycle.configured = true;
+        Ok(())
+    }
+
+    fn configure(&self, paths: &BundlePaths, last_error: LastErrorFn) -> Result<(), UpdaterError> {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.configure_locked(&mut lifecycle, paths, last_error)
+    }
+
+    fn ensure_configured(
+        &self,
+        lifecycle: &mut UpdaterLifecycle,
+        last_error: LastErrorFn,
+    ) -> Result<(), UpdaterError> {
+        self.symbols.available()?;
+        if !lifecycle.configured {
+            let paths = BundlePaths {
+                exe_dir: lifecycle.bundle_paths.exe_dir.clone(),
+                resources_dir: lifecycle.bundle_paths.resources_dir.clone(),
+            };
+            self.configure_locked(lifecycle, &paths, last_error)?;
+        }
+        Ok(())
+    }
+
+    fn core_error(last_error: LastErrorFn, fallback: &str) -> UpdaterError {
+        let message = c_string_to_string(unsafe { last_error() });
+        UpdaterError::CoreFailure(if message.is_empty() {
+            fallback.into()
+        } else {
+            message
+        })
+    }
+
+    fn take_string(
+        value: *mut c_char,
+        free: FreeCoreStringFn,
+        last_error: LastErrorFn,
+    ) -> Result<String, UpdaterError> {
+        if value.is_null() {
+            return Err(Self::core_error(
+                last_error,
+                "core returned a null updater response",
+            ));
+        }
+        let result = unsafe { CStr::from_ptr(value) }
+            .to_str()
+            .map(str::to_owned)
+            .map_err(|_| UpdaterError::InvalidResponse("core returned non-UTF-8 JSON".into()));
+        // Return ownership even when validation or decoding fails.
+        unsafe { free(value) };
+        result
+    }
+
+    fn request(
+        &self,
+        request: UpdaterRequest<'_>,
+        free: FreeCoreStringFn,
+        last_error: LastErrorFn,
+    ) -> Result<UpdaterRequestResult, UpdaterError> {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.ensure_configured(&mut lifecycle, last_error)?;
+        let json = CString::new(request.to_json())
+            .map_err(|error| UpdaterError::InvalidConfiguration(error.to_string()))?;
+        let response = unsafe { (self.symbols.request.unwrap())(json.as_ptr()) };
+        UpdaterRequestResult::from_json(&Self::take_string(response, free, last_error)?)
+    }
+
+    fn state(
+        &self,
+        free: FreeCoreStringFn,
+        last_error: LastErrorFn,
+    ) -> Result<UpdaterState, UpdaterError> {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.ensure_configured(&mut lifecycle, last_error)?;
+        let response = unsafe { (self.symbols.get_state.unwrap())() };
+        UpdaterState::from_json(&Self::take_string(response, free, last_error)?)
+    }
+
+    fn events(
+        &self,
+        after: u64,
+        limit: u32,
+        free: FreeCoreStringFn,
+        last_error: LastErrorFn,
+    ) -> Result<UpdaterEvents, UpdaterError> {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.ensure_configured(&mut lifecycle, last_error)?;
+        let response = unsafe { (self.symbols.get_events.unwrap())(after, limit) };
+        UpdaterEvents::from_json(&Self::take_string(response, free, last_error)?)
+    }
+
+    fn shutdown(&self) -> Result<(), UpdaterError> {
+        self.symbols.available()?;
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        unsafe { (self.symbols.shutdown.unwrap())() };
+        lifecycle.configured = false;
+        Ok(())
+    }
+
+    fn shutdown_if_configured(&self) {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if lifecycle.configured {
+            if let Some(shutdown) = self.symbols.shutdown {
+                unsafe { shutdown() };
+            }
+            lifecycle.configured = false;
+        }
+    }
+}
+
+type InsightsConfigureFn = unsafe extern "C" fn(*const c_char) -> bool;
+type InsightsTrackFn = unsafe extern "C" fn(*const c_char, *const c_char) -> bool;
+type InsightsIdentifyFn = unsafe extern "C" fn(*const c_char);
+type InsightsActionFn = unsafe extern "C" fn();
+type InsightsSetEnabledFn = unsafe extern "C" fn(bool);
+type InsightsGetInstallationIdFn = unsafe extern "C" fn() -> *mut c_char;
+
+#[derive(Default)]
+struct InstallationSymbols {
+    configure: Option<InsightsConfigureFn>,
+    installation_id: Option<InsightsGetInstallationIdFn>,
+}
+
+impl InstallationSymbols {
+    fn load(lib: &dynlib::DynamicLibrary) -> Self {
+        Self {
+            configure: lib.symbol("installationConfigure").ok(),
+            installation_id: lib.symbol("getInstallationId").ok(),
+        }
+    }
+
+    fn configure(&self, config: &InstallationConfig) -> Result<bool, String> {
+        let Some(configure) = self.configure else {
+            return Ok(false);
+        };
+        let json = to_c_string(&config.to_json(), "Installation configuration")?;
+        Ok(unsafe { configure(json.as_ptr()) })
+    }
+
+    fn get_id(&self, free: FreeCoreStringFn) -> Option<String> {
+        let value = unsafe { (self.installation_id?)() };
+        if value.is_null() {
+            return None;
+        }
+        let result = c_string_to_string(value);
+        unsafe { free(value) };
+        if result.is_empty() { None } else { Some(result) }
+    }
+}
+
+#[derive(Default)]
+struct InsightsSymbols {
+    configure: Option<InsightsConfigureFn>,
+    track: Option<InsightsTrackFn>,
+    identify: Option<InsightsIdentifyFn>,
+    reset: Option<InsightsActionFn>,
+    set_enabled: Option<InsightsSetEnabledFn>,
+    installation_id: Option<InsightsGetInstallationIdFn>,
+    flush: Option<InsightsActionFn>,
+    shutdown: Option<InsightsActionFn>,
+}
+
+impl InsightsSymbols {
+    fn load(lib: &dynlib::DynamicLibrary) -> Self {
+        Self {
+            configure: lib.symbol("insightsConfigure").ok(),
+            track: lib.symbol("insightsTrack").ok(),
+            identify: lib.symbol("insightsIdentify").ok(),
+            reset: lib.symbol("insightsReset").ok(),
+            set_enabled: lib.symbol("insightsSetEnabled").ok(),
+            installation_id: lib.symbol("insightsGetInstallationId").ok(),
+            flush: lib.symbol("insightsFlush").ok(),
+            shutdown: lib.symbol("insightsShutdown").ok(),
+        }
+    }
+}
+
 type LastErrorFn = unsafe extern "C" fn() -> *const c_char;
 type RunMainThreadFn =
     unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, c_int) -> c_int;
@@ -967,6 +2151,10 @@ struct Symbols {
 pub struct Core {
     _lib: dynlib::DynamicLibrary,
     symbols: Symbols,
+    installation: InstallationSymbols,
+    insights: InsightsSymbols,
+    insights_configured: AtomicBool,
+    updater: UpdaterBinding,
 }
 
 unsafe impl Send for Core {}
@@ -974,7 +2162,10 @@ unsafe impl Sync for Core {}
 
 impl Core {
     pub fn load() -> Result<Self, String> {
-        let bundle_paths = resolve_bundle_paths()?;
+        Self::load_bundle(resolve_bundle_paths()?)
+    }
+
+    fn load_bundle(bundle_paths: BundlePaths) -> Result<Self, String> {
         let lib_path = bundle_paths.exe_dir.join(core_library_name());
         let lib = dynlib::DynamicLibrary::open(&lib_path)?;
 
@@ -1118,7 +2309,216 @@ impl Core {
             (symbols.set_quit_requested_handler)(Some(quit_requested_trampoline));
         }
 
-        Ok(Self { _lib: lib, symbols })
+        let installation = InstallationSymbols::load(&lib);
+        let insights = InsightsSymbols::load(&lib);
+        // Loading the SDK does not configure or request an update. The core
+        // resolves bundle metadata only when the updater is first used.
+        let updater = UpdaterBinding::new(UpdaterSymbols::load(&lib), &bundle_paths);
+        let core = Self {
+            _lib: lib,
+            symbols,
+            installation,
+            insights,
+            insights_configured: AtomicBool::new(false),
+            updater,
+        };
+        if let Some(config) = installation_config_from_bundle(&bundle_paths) {
+            // Identity is local and independent of the Insights background worker.
+            let _ = core.installation_configure(&config);
+            if let Some(config) = insights_config_from_bundle(&bundle_paths) {
+                // Analytics initialization must never prevent the app from opening.
+                let _ = core.insights_configure(&config);
+            }
+        }
+        Ok(core)
+    }
+
+    /// Configures the updater from bundle directories. The core reads all
+    /// metadata and owns installation identity. This does not check the network.
+    /// Other updater methods lazily configure the current bundle if needed.
+    /// The updater is process-wide; use one application Core handle.
+    pub fn updater_configure(&self, bundle_paths: &BundlePaths) -> Result<(), UpdaterError> {
+        self.updater
+            .configure(bundle_paths, self.symbols.last_error)
+    }
+
+    pub fn updater_local_info(&self) -> Result<LocalUpdateInfo, UpdaterError> {
+        Ok(self.updater_state()?.local_info)
+    }
+
+    /// Queues an asynchronous check. Poll state or events for completion.
+    pub fn updater_check(&self) -> Result<UpdaterRequestResult, UpdaterError> {
+        self.updater_request(UpdaterRequest::Check)
+    }
+
+    /// Queues preparation of the update selected by the core.
+    pub fn updater_download(&self) -> Result<UpdaterRequestResult, UpdaterError> {
+        self.updater_request(UpdaterRequest::Download)
+    }
+
+    /// Requests an approval token for a prepared update. This never quits.
+    /// Run the app's normal quit policy before approving, then wait for
+    /// `updater_state()?.quit_ready` before stopping the event loop.
+    pub fn updater_request_apply(&self) -> Result<UpdaterRequestResult, UpdaterError> {
+        self.updater_request(UpdaterRequest::RequestApply)
+    }
+
+    /// Approves or vetoes the exact operation and approval token returned by
+    /// the core. Approval is asynchronous and does not itself mean quit-ready.
+    pub fn updater_approve_apply(
+        &self,
+        operation_id: &str,
+        approval_id: &str,
+        approved: bool,
+    ) -> Result<UpdaterRequestResult, UpdaterError> {
+        self.updater_request(UpdaterRequest::ApproveApply {
+            operation_id,
+            approval_id,
+            approved,
+        })
+    }
+
+    /// Reconciles the previous apply result through the core.
+    pub fn updater_reconcile(&self) -> Result<UpdaterRequestResult, UpdaterError> {
+        self.updater_request(UpdaterRequest::Reconcile)
+    }
+
+    pub fn updater_cancel(&self, operation_id: &str) -> Result<UpdaterRequestResult, UpdaterError> {
+        self.updater_request(UpdaterRequest::Cancel { operation_id })
+    }
+
+    pub fn updater_state(&self) -> Result<UpdaterState, UpdaterError> {
+        self.updater
+            .state(self.symbols.free_core_string, self.symbols.last_error)
+    }
+
+    /// Reads the bounded event stream. Pass `next_sequence` unchanged as the
+    /// next `after` cursor. Start at zero; inspect `overflow` for missed events.
+    pub fn updater_events(&self, after: u64, limit: u32) -> Result<UpdaterEvents, UpdaterError> {
+        self.updater.events(
+            after,
+            limit,
+            self.symbols.free_core_string,
+            self.symbols.last_error,
+        )
+    }
+
+    /// Stops and joins core updater work. Also called before Core unloads.
+    /// Calling another updater method afterwards configures the worker again.
+    pub fn updater_shutdown(&self) -> Result<(), UpdaterError> {
+        self.updater.shutdown()
+    }
+
+    fn updater_request(
+        &self,
+        request: UpdaterRequest<'_>,
+    ) -> Result<UpdaterRequestResult, UpdaterError> {
+        self.updater.request(
+            request,
+            self.symbols.free_core_string,
+            self.symbols.last_error,
+        )
+    }
+
+    /// Configures only the persisted installation identity, without telemetry.
+    /// Normal bundled apps are configured automatically by `Core::load`.
+    pub fn installation_configure(&self, config: &InstallationConfig) -> Result<bool, String> {
+        self.installation.configure(config)
+    }
+
+    /// Shared app/profile installation ID. This works with Insights disabled.
+    /// Applications may display it in About, Help, or their own settings UI.
+    pub fn installation_id(&self) -> Option<String> {
+        self.installation.get_id(self.symbols.free_core_string)
+    }
+
+    /// Configures the native worker without waiting for a network request.
+    /// Returns false when the loaded core does not provide Insights.
+    pub fn insights_configure(&self, config: &InsightsConfig) -> Result<bool, String> {
+        let Some(configure) = self.insights.configure else {
+            return Ok(false);
+        };
+        // Starting a worker is unsafe if this core cannot stop it before unload.
+        if self.insights.shutdown.is_none() {
+            return Ok(false);
+        }
+        let json = to_c_string(&config.to_json(), "Insights configuration")?;
+        let configured = unsafe { configure(json.as_ptr()) };
+        if configured {
+            self.insights_configured.store(true, Ordering::Release);
+        }
+        Ok(configured)
+    }
+
+    /// Enqueues a custom event. `properties_json` must be a JSON object; the
+    /// native core validates and bounds it. False means the event was not queued.
+    pub fn insights_track(&self, name: &str, properties_json: &str) -> Result<bool, String> {
+        let Some(track) = self.insights.track else {
+            return Ok(false);
+        };
+        let name = to_c_string(name, "Insights event name")?;
+        let properties = to_c_string(properties_json, "Insights event properties")?;
+        Ok(unsafe { track(name.as_ptr(), properties.as_ptr()) })
+    }
+
+    /// Associates subsequent custom events with an application-defined opaque user ID.
+    /// None clears the association without changing historical events.
+    /// Neither operation changes the app session or its duration.
+    pub fn insights_identify(&self, user_id: Option<&str>) -> Result<(), String> {
+        let Some(identify) = self.insights.identify else {
+            return Ok(());
+        };
+        let user_id = user_id
+            .map(|value| to_c_string(value, "Insights user ID"))
+            .transpose()?;
+        unsafe { identify(user_id.as_ref().map_or(ptr::null(), |value| value.as_ptr())) };
+        Ok(())
+    }
+
+    /// Clears the user association. The native core owns installation identity.
+    pub fn insights_reset(&self) {
+        if let Some(reset) = self.insights.reset {
+            unsafe { reset() };
+        }
+    }
+
+    pub fn insights_set_enabled(&self, enabled: bool) {
+        if let Some(set_enabled) = self.insights.set_enabled {
+            unsafe { set_enabled(enabled) };
+        }
+    }
+
+    /// Returns the app/profile-scoped random installation ID, when configured.
+    pub fn insights_installation_id(&self) -> Option<String> {
+        let installation_id = self.insights.installation_id?;
+        let value = unsafe { installation_id() };
+        if value.is_null() {
+            return None;
+        }
+        let result = c_string_to_string(value);
+        unsafe { (self.symbols.free_core_string)(value) };
+        if result.is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+
+    /// Requests a background send; this does not wait for network availability.
+    pub fn insights_flush(&self) {
+        if let Some(flush) = self.insights.flush {
+            unsafe { flush() };
+        }
+    }
+
+    /// Stops the native worker before unloading the core. Queued events remain
+    /// on disk for the next launch; shutdown does not force a network delivery.
+    pub fn insights_shutdown(&self) {
+        if self.insights_configured.swap(false, Ordering::AcqRel) {
+            if let Some(shutdown) = self.insights.shutdown {
+                unsafe { shutdown() };
+            }
+        }
     }
 
     pub fn configure_webview_runtime_from_executable_dir(
@@ -2315,6 +3715,14 @@ impl Core {
     }
 }
 
+impl Drop for Core {
+    fn drop(&mut self) {
+        // The core joins its updater worker before the library can unload.
+        self.updater.shutdown_if_configured();
+        self.insights_shutdown();
+    }
+}
+
 fn core_library_name() -> &'static str {
     if cfg!(windows) {
         "ElectrobunCore.dll"
@@ -2727,6 +4135,275 @@ fn effective_install_root_name(fallback: &str) -> String {
 }
 
 #[cfg(test)]
+mod installation_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    static CONFIGURATION: Mutex<Option<String>> = Mutex::new(None);
+    static FREED: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn configure(config: *const c_char) -> bool {
+        *CONFIGURATION.lock().unwrap() = Some(c_string_to_string(config));
+        true
+    }
+
+    unsafe extern "C" fn installation_id() -> *mut c_char {
+        CString::new("0123456789abcdef0123456789abcdef").unwrap().into_raw()
+    }
+
+    unsafe extern "C" fn free(value: *mut c_char) {
+        drop(CString::from_raw(value));
+        FREED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn hosting_only_and_disabled_insights_resolve_the_same_local_identity() {
+        let version = r#"{"managed":{"appId":"app_123"},"channel":"stable"}"#;
+        for build in [
+            "{}",
+            r#"{"insights":null}"#,
+            r#"{"insights":{"appId":"app_123","enabled":false}}"#,
+            r#"{"insights":{"appId":"app_123","enabled":true}}"#,
+        ] {
+            let config = installation_config_from_json(build, version, "/profile/insights".into()).unwrap();
+            assert_eq!(config.app_id.as_deref(), Some("app_123"));
+            assert_eq!(config.storage_path, "/profile/insights");
+            let json = config.to_json();
+            assert_eq!(insights_json_object_fields(&json).unwrap().len(), 2);
+            assert!(insights_json_field(&json, "enabled").is_none());
+        }
+        assert!(insights_config_from_json("{}", version, "/profile/insights".into()).is_none());
+        let config = installation_config_from_json(
+            r#"{"insights":{"appId":"app_123","enabled":false}}"#,
+            "{}",
+            "/profile/insights".into(),
+        ).unwrap();
+        assert_eq!(config.app_id.as_deref(), Some("app_123"));
+        let config = installation_config_from_json(
+            r#"{"managed":{"appId":"app_123"}}"#,
+            "{}",
+            "/profile/insights".into(),
+        ).unwrap();
+        assert_eq!(config.app_id.as_deref(), Some("app_123"));
+    }
+
+    #[test]
+    fn applications_without_managed_services_still_have_local_identity() {
+        for build in ["{}", r#"{"example":{"managed":{"appId":"other_app"}}}"#] {
+            let config = installation_config_from_json(build, "{}", "/profile/insights".into()).unwrap();
+            assert!(config.app_id.is_none());
+            assert_eq!(config.storage_path, "/profile/insights");
+            let json = config.to_json();
+            assert!(insights_json_field(&json, "appId").is_none());
+            assert_eq!(insights_json_object_fields(&json).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn identity_rejects_conflicting_or_malformed_service_scopes() {
+        for (build, version) in [
+            (r#"{"insights":{"appId":"app_one"}}"#, r#"{"managed":{"appId":"app_two"}}"#),
+            (r#"{"managed":{"appId":"app_one"}}"#, r#"{"managed":{"appId":"app_two"}}"#),
+            (r#"{"insights":{"appId":null}}"#, r#"{"managed":{"appId":"app_one"}}"#),
+            ("{}", r#"{"managed":{"appId":""}}"#),
+            ("{}", r#"{"managed":"app_one"}"#),
+            ("{", r#"{"managed":{"appId":"app_one"}}"#),
+        ] {
+            assert!(installation_config_from_json(build, version, "profile".into()).is_none(), "{build} / {version}");
+        }
+    }
+
+    #[test]
+    fn shared_getter_calls_only_identity_symbols_and_frees_native_string() {
+        let api = InstallationSymbols { configure: Some(configure), installation_id: Some(installation_id) };
+        let config = InstallationConfig { app_id: Some("app_123".into()), storage_path: "/profile with spaces/insights".into() };
+        assert!(api.configure(&config).unwrap());
+        let payload = CONFIGURATION.lock().unwrap().clone().unwrap();
+        assert_eq!(insights_json_string(&payload, "appId"), config.app_id);
+        assert_eq!(insights_json_string(&payload, "storagePath").unwrap(), config.storage_path);
+        assert_eq!(api.get_id(free).as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        assert_eq!(FREED.load(Ordering::SeqCst), 1);
+
+        let unavailable = InstallationSymbols::default();
+        assert!(!unavailable.configure(&config).unwrap());
+        assert!(unavailable.get_id(free).is_none());
+        assert_eq!(FREED.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod insights_tests {
+    use super::{
+        insights_app_info_from_json, insights_config_from_json, insights_decode_string,
+        insights_json_field, InsightsConfig, DEFAULT_INSIGHTS_API_URL,
+    };
+
+    #[test]
+    fn managed_service_defaults_without_an_api_url_and_keeps_explicit_overrides() {
+        let config = insights_config_from_json(
+            r#"{"insights":{"appId":"app_123"}}"#,
+            r#"{"channel":"stable"}"#,
+            "/profile/insights".into(),
+        ).unwrap();
+        assert_eq!(config.api_url, DEFAULT_INSIGHTS_API_URL);
+        assert!(!config.enabled);
+        assert_eq!(InsightsConfig::default().api_url, DEFAULT_INSIGHTS_API_URL);
+        assert!(!InsightsConfig::default().enabled);
+        assert_eq!(
+            insights_decode_string(insights_json_field(&config.to_json(), "apiUrl").unwrap()).unwrap(),
+            DEFAULT_INSIGHTS_API_URL,
+        );
+        let override_config = insights_config_from_json(
+            r#"{"insights":{"appId":"app_123","apiUrl":"http://127.0.0.1:8787"}}"#,
+            r#"{"channel":"canary"}"#,
+            "/profile/insights".into(),
+        ).unwrap();
+        assert_eq!(override_config.api_url, "http://127.0.0.1:8787");
+        for value in ["null", "false", "123", r#""""#] {
+            let build = format!(r#"{{"insights":{{"appId":"app_123","apiUrl":{value}}}}}"#);
+            assert!(insights_config_from_json(&build, r#"{"channel":"stable"}"#, "profile".into()).is_none());
+        }
+    }
+
+    #[test]
+    fn storage_profile_requires_top_level_app_identifier() {
+        for version in [
+            "{}",
+            r#"{"identifier":""}"#,
+            r#"{"identifier":null}"#,
+            r#"{"example":{"identifier":"other.app","name":"Other","channel":"stable"}}"#,
+        ] {
+            assert!(insights_app_info_from_json(version).is_none(), "{version}");
+        }
+        let info = insights_app_info_from_json(
+            r#"{"example":{"identifier":"other.app","name":"Other","channel":"stable"},"identifier":"actual.app"}"#,
+        ).unwrap();
+        assert_eq!(info.identifier, "actual.app");
+        assert_eq!(info.name, "Electrobun");
+        assert_eq!(info.channel, "dev");
+    }
+
+    #[test]
+    fn bundled_managed_custom_origin_preserves_identity_and_disabled_collection() {
+        // Hutch has already selected this origin for both managed updates and
+        // Insights; the SDK passes it to the core without changing its scope.
+        let config = insights_config_from_json(
+            r#"{"insights":{"appId":"app_123","apiUrl":"https://updates.example.test"},"managed":{"appId":"app_123","baseUrl":"https://updates.example.test"}}"#,
+            r#"{"version":"1.5.0","hash":"custom-build","channel":"stable","managed":{"appId":"app_123","baseUrl":"https://updates.example.test"}}"#,
+            "/profile/insights".into(),
+        ).unwrap();
+        assert_eq!(config.api_url, "https://updates.example.test");
+        assert_eq!(config.app_id, "app_123");
+        assert_eq!(config.version, "1.5.0");
+        assert_eq!(config.build_hash, "custom-build");
+        assert_eq!(config.channel, "stable");
+        assert!(!config.enabled);
+        assert_eq!(
+            insights_decode_string(insights_json_field(&config.to_json(), "apiUrl").unwrap()).unwrap(),
+            "https://updates.example.test",
+        );
+    }
+
+    #[test]
+    fn bundled_insights_preserve_external_distribution_and_build_identity() {
+        let config = insights_config_from_json(
+            r#"{"insights":{"appId":"app_123","apiUrl":"https://cloud.example/v1/electrobun","enabled":true},"updateAuthority":"external","distribution":"app-store"}"#,
+            r#"{"version":"2.1.0","hash":"abc123","channel":"stable"}"#,
+            "/profile/insights".into(),
+        ).unwrap();
+        assert_eq!(config.app_id, "app_123");
+        assert_eq!(config.storage_path, "/profile/insights");
+        assert_eq!(config.version, "2.1.0");
+        assert_eq!(config.build_hash, "abc123");
+        assert_eq!(config.update_authority, "external");
+        assert_eq!(config.distribution, "app-store");
+        assert!(config.enabled);
+    }
+
+    #[test]
+    fn immutable_packaged_distribution_takes_precedence_over_build_defaults() {
+        let config = insights_config_from_json(
+            r#"{"insights":{"appId":"a","apiUrl":"https://cloud.example"},"updateAuthority":"direct","distribution":"direct"}"#,
+            r#"{"channel":"stable","updateAuthority":"external","distribution":"app-store"}"#,
+            "profile".into(),
+        ).unwrap();
+        assert_eq!(config.update_authority, "external");
+        assert_eq!(config.distribution, "app-store");
+    }
+
+    #[test]
+    fn every_channel_requires_explicit_opt_in_and_nested_flags_do_not_opt_in() {
+        for channel in [None, Some("dev"), Some("canary"), Some("stable")] {
+            let version = channel.map_or_else(|| "{}".into(), |value| format!(r#"{{"channel":"{value}"}}"#));
+            for extras in [
+                "",
+                r#", "example":{"enabled":true}"#,
+                r#", "enabled":false"#,
+            ] {
+                let build = format!(
+                    r#"{{"insights":{{"appId":"a","apiUrl":"https://cloud.example"{extras}}}}}"#
+                );
+                assert!(
+                    !insights_config_from_json(&build, &version, "profile".into())
+                        .unwrap()
+                        .enabled
+                );
+            }
+            let build = r#"{"insights":{"appId":"a","apiUrl":"https://cloud.example","enabled":true}}"#;
+            assert!(
+                insights_config_from_json(build, &version, "profile".into())
+                    .unwrap()
+                    .enabled
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_or_nested_configuration_cannot_enable_collection() {
+        for build in [
+            "{}",
+            r#"{"example":{"insights":{"appId":"a","apiUrl":"https://cloud.example"}}}"#,
+            r#"{"insights":{"example":{"appId":"a","apiUrl":"https://cloud.example"}}}"#,
+            r#"{"insights":{"appId":"a","apiUrl":"https://cloud.example","enabled":"true"}}"#,
+            r#"{"insights":{"appId":"a","apiUrl":"https://cloud.example","enabled":true,"enabled":false}}"#,
+            r#"{"insights":{"appId":"a","apiUrl":"https://cloud.example"},}"#,
+            r#"{"insights":{"appId":"a","apiUrl":"https://cloud.example"}} garbage"#,
+            r#"{"insights":{"appId":"a","apiUrl":"https://cloud.example"},"bad":01}"#,
+        ] {
+            assert!(
+                insights_config_from_json(build, r#"{"channel":"stable"}"#, "profile".into())
+                    .is_none(),
+                "{build}"
+            );
+        }
+    }
+
+    #[test]
+    fn serialization_escapes_paths_and_ids_and_preserves_unicode() {
+        let config = InsightsConfig {
+            app_id: "app\"\\\n雪".into(),
+            storage_path: "C:\\Users\\Name\\insights".into(),
+            ..InsightsConfig::default()
+        };
+        let json = config.to_json();
+        assert_eq!(
+            insights_decode_string(insights_json_field(&json, "appId").unwrap()).unwrap(),
+            config.app_id
+        );
+        assert_eq!(
+            insights_decode_string(insights_json_field(&json, "storagePath").unwrap()).unwrap(),
+            config.storage_path
+        );
+        assert_eq!(
+            insights_decode_string(r#""\u96ea\ud83d\ude00""#).unwrap(),
+            "雪😀"
+        );
+        assert!(insights_decode_string(r#""\ud800""#).is_none());
+    }
+}
+
+#[cfg(test)]
 mod install_root_name_tests {
     use super::{is_safe_install_root_name, AppInfo};
 
@@ -2794,5 +4471,562 @@ mod screen_capture_tests {
         let error = screen_capture_layout(Rect::new(0.0, 0.0, u32::MAX as f64, u32::MAX as f64))
             .unwrap_err();
         assert!(error.contains("overflowed u64"));
+    }
+}
+
+#[cfg(test)]
+mod updater_tests {
+    use super::*;
+
+    const LOCAL: &str = r#"{"version":"1.0","hash":"old","baseUrl":"https://example.invalid","channel":"stable","name":"Demo","displayName":"Demo 雪","identifier":"dev.demo","managed":{"appId":"app_1","apiUrl":"https://managed.invalid"},"updateAuthority":"direct"}"#;
+    const UPDATE: &str =
+        r#"{"version":"2.0","hash":"new","updateAvailable":true,"updateReady":true,"error":""}"#;
+    const ACCEPTED: &str =
+        r#"{"schemaVersion":1,"accepted":true,"operationId":"operation-1","error":null}"#;
+
+    fn state_json(quit_ready: bool) -> String {
+        format!(
+            r#"{{"schemaVersion":1,"revision":18446744073709551615,"operationId":"operation-1","operation":"requestApply","operationState":"awaitingApproval","localInfo":{LOCAL},"updateInfo":{UPDATE},"approval":{{"id":"approval-1","preparedHash":"new"}},"quitReady":{quit_ready},"channelRoot":"/profile/update","operations":[{{"operationId":"prior-check","operation":"check","state":"completed","error":null,"updateInfo":{UPDATE}}}]}}"#
+        )
+    }
+
+    fn events_json() -> &'static str {
+        r#"{"schemaVersion":1,"entries":[{"sequence":18446744073709551615,"operationId":"operation-1","status":"download-progress","message":"Downloading 雪","timestamp":-123,"details":{"fromHash":"old","toHash":"new","currentHash":"old","latestHash":"new","patchNumber":2,"totalPatchesApplied":1,"progress":12.5,"bytesDownloaded":18446744073709551615,"totalBytes":18446744073709551615,"usedPatchPath":true,"errorMessage":"","url":"https://example.invalid/update","zstdPath":"/app/bin/zstd","exitCode":null}}],"nextSequence":18446744073709551615,"oldestSequence":4,"overflow":true}"#
+    }
+
+    #[derive(Default)]
+    struct FakeCore {
+        configured: Vec<String>,
+        requests: Vec<String>,
+        event_cursors: Vec<(u64, u32)>,
+        calls: Vec<&'static str>,
+        freed: usize,
+        configuration_fails: bool,
+        response: Option<Vec<u8>>,
+        null_response: bool,
+    }
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    static FAKE: Mutex<Option<FakeCore>> = Mutex::new(None);
+
+    fn reset_fake() {
+        *FAKE.lock().unwrap() = Some(FakeCore::default());
+    }
+
+    fn fake_response(default: &str) -> *mut c_char {
+        let fake = FAKE.lock().unwrap();
+        let fake = fake.as_ref().unwrap();
+        if fake.null_response {
+            return ptr::null_mut();
+        }
+        let response = fake.response.as_deref().unwrap_or(default.as_bytes());
+        CString::new(response).unwrap().into_raw()
+    }
+
+    unsafe extern "C" fn configure(value: *const c_char) -> bool {
+        let mut fake = FAKE.lock().unwrap();
+        let fake = fake.as_mut().unwrap();
+        fake.calls.push("configure");
+        fake.configured.push(c_string_to_string(value));
+        !fake.configuration_fails
+    }
+
+    unsafe extern "C" fn request(value: *const c_char) -> *mut c_char {
+        {
+            let mut fake = FAKE.lock().unwrap();
+            let fake = fake.as_mut().unwrap();
+            fake.calls.push("request");
+            fake.requests.push(c_string_to_string(value));
+        }
+        fake_response(ACCEPTED)
+    }
+
+    unsafe extern "C" fn get_state() -> *mut c_char {
+        FAKE.lock().unwrap().as_mut().unwrap().calls.push("state");
+        fake_response(&state_json(false))
+    }
+
+    unsafe extern "C" fn get_events(after: u64, limit: u32) -> *mut c_char {
+        {
+            let mut fake = FAKE.lock().unwrap();
+            let fake = fake.as_mut().unwrap();
+            fake.calls.push("events");
+            fake.event_cursors.push((after, limit));
+        }
+        fake_response(events_json())
+    }
+
+    unsafe extern "C" fn shutdown() {
+        FAKE.lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .calls
+            .push("shutdown");
+    }
+
+    unsafe extern "C" fn free(value: *mut c_char) {
+        drop(CString::from_raw(value));
+        let mut fake = FAKE.lock().unwrap();
+        let fake = fake.as_mut().unwrap();
+        fake.calls.push("free");
+        fake.freed += 1;
+    }
+
+    unsafe extern "C" fn last_error() -> *const c_char {
+        b"native updater error\0".as_ptr().cast()
+    }
+
+    fn symbols() -> UpdaterSymbols {
+        UpdaterSymbols {
+            configure: Some(configure),
+            request: Some(request),
+            get_state: Some(get_state),
+            get_events: Some(get_events),
+            shutdown: Some(shutdown),
+        }
+    }
+
+    fn bundle() -> BundlePaths {
+        BundlePaths {
+            exe_dir: "/app/quote\" and 雪/bin".into(),
+            resources_dir: "/app/quote\" and 雪/Resources".into(),
+        }
+    }
+
+    #[test]
+    fn binding_is_lazy_and_only_passes_bundle_paths_to_core() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_fake();
+        let api = UpdaterBinding::new(symbols(), &bundle());
+        api.shutdown_if_configured();
+        assert!(FAKE.lock().unwrap().as_ref().unwrap().calls.is_empty());
+        let state = api.state(free, last_error).unwrap();
+        assert!(!state.quit_ready);
+        assert_eq!(state.approval.unwrap().id, "approval-1");
+        let events = api.events(u64::MAX - 1, 37, free, last_error).unwrap();
+        assert_eq!(events.next_sequence, u64::MAX);
+        let fake = FAKE.lock().unwrap();
+        let fake = fake.as_ref().unwrap();
+        assert_eq!(fake.configured.len(), 1);
+        let configuration = UpdaterJson::new(&fake.configured[0]).unwrap();
+        assert_eq!(configuration.0.len(), 3);
+        assert_eq!(configuration.schema().unwrap(), 1);
+        assert_eq!(
+            configuration.string("exeDir").unwrap(),
+            bundle().exe_dir.to_str().unwrap()
+        );
+        assert_eq!(
+            configuration.string("resourcesDir").unwrap(),
+            bundle().resources_dir.to_str().unwrap()
+        );
+        assert!(fake.requests.is_empty());
+        assert_eq!(fake.event_cursors, vec![(u64::MAX - 1, 37)]);
+        assert_eq!(fake.freed, 2);
+    }
+
+    #[test]
+    fn state_and_events_preserve_schema_types_and_approval_does_not_mean_quit_ready() {
+        let state = UpdaterState::from_json(&state_json(false)).unwrap();
+        assert_eq!(state.revision, u64::MAX);
+        assert_eq!(
+            state.operation_state,
+            UpdaterOperationState::AwaitingApproval
+        );
+        assert!(state.update_info.update_ready);
+        assert!(state.approval.is_some());
+        assert!(!state.quit_ready);
+        assert!(
+            UpdaterState::from_json(&state_json(true))
+                .unwrap()
+                .quit_ready
+        );
+        assert_eq!(state.local_info.display_name.as_deref(), Some("Demo 雪"));
+        assert_eq!(state.local_info.managed.unwrap().app_id, "app_1");
+        assert_eq!(state.operations[0].operation_id, "prior-check");
+        assert_eq!(
+            state.operations[0].update_info.as_ref().unwrap().hash,
+            "new"
+        );
+        let events = UpdaterEvents::from_json(events_json()).unwrap();
+        assert!(events.overflow);
+        assert_eq!(events.entries[0].timestamp, -123);
+        let details = events.entries[0].details.as_ref().unwrap();
+        assert_eq!(details.progress, Some(12.5));
+        assert_eq!(details.bytes_downloaded, Some(u64::MAX));
+        assert_eq!(details.exit_code, None);
+        assert_eq!(details.used_patch_path, Some(true));
+    }
+
+    #[test]
+    fn events_accept_operation_ids_omitted_by_the_core_serializer() {
+        for operation_field in ["", "\"operationId\":null,"] {
+            let source = format!(
+                r#"{{"schemaVersion":1,"entries":[{{"sequence":1,{operation_field}"status":"idle","message":"Updater configured","timestamp":123}}],"nextSequence":1,"oldestSequence":1,"overflow":false}}"#
+            );
+            let events = UpdaterEvents::from_json(&source).unwrap();
+            assert_eq!(events.entries[0].operation_id, None);
+            assert_eq!(events.entries[0].details, None);
+            assert_eq!(events.entries[0].status, "idle");
+        }
+    }
+
+    #[test]
+    fn requests_preserve_tokens_and_veto_without_quit_side_effects() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_fake();
+        let api = UpdaterBinding::new(symbols(), &bundle());
+        for request in [
+            UpdaterRequest::Check,
+            UpdaterRequest::Download,
+            UpdaterRequest::RequestApply,
+            UpdaterRequest::Reconcile,
+        ] {
+            assert!(api.request(request, free, last_error).unwrap().accepted);
+        }
+        api.request(
+            UpdaterRequest::ApproveApply {
+                operation_id: "operation\"雪",
+                approval_id: "token\\\n",
+                approved: false,
+            },
+            free,
+            last_error,
+        )
+        .unwrap();
+        api.request(
+            UpdaterRequest::Cancel {
+                operation_id: "operation\"雪",
+            },
+            free,
+            last_error,
+        )
+        .unwrap();
+        let fake = FAKE.lock().unwrap();
+        let fake = fake.as_ref().unwrap();
+        let actions: Vec<String> = fake
+            .requests
+            .iter()
+            .map(|request| UpdaterJson::new(request).unwrap().string("action").unwrap())
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                "check",
+                "download",
+                "requestApply",
+                "reconcile",
+                "approveApply",
+                "cancel"
+            ]
+        );
+        let approval = UpdaterJson::new(&fake.requests[4]).unwrap();
+        assert_eq!(approval.schema().unwrap(), 1);
+        assert_eq!(approval.string("operationId").unwrap(), "operation\"雪");
+        assert_eq!(approval.string("approvalId").unwrap(), "token\\\n");
+        assert!(!approval.boolean("approved").unwrap());
+        let cancel = UpdaterJson::new(&fake.requests[5]).unwrap();
+        assert_eq!(cancel.string("operationId").unwrap(), "operation\"雪");
+        assert_eq!(fake.freed, 6);
+        assert!(!fake.calls.contains(&"shutdown"));
+    }
+
+    #[test]
+    fn every_owned_response_is_freed_on_rejection_invalid_json_and_invalid_utf8() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_fake();
+        let api = UpdaterBinding::new(symbols(), &bundle());
+        let cases = [
+            br#"{"schemaVersion":1,"accepted":false,"operationId":"busy-operation","error":"updater busy"}"#.to_vec(),
+            b"{invalid".to_vec(),
+            vec![0xff],
+        ];
+        for response in cases {
+            FAKE.lock().unwrap().as_mut().unwrap().response = Some(response);
+            assert!(api
+                .request(UpdaterRequest::Check, free, last_error)
+                .is_err());
+        }
+        assert_eq!(FAKE.lock().unwrap().as_ref().unwrap().freed, 3);
+        FAKE.lock().unwrap().as_mut().unwrap().null_response = true;
+        assert!(
+            matches!(api.state(free, last_error), Err(UpdaterError::CoreFailure(message)) if message == "native updater error")
+        );
+        assert_eq!(FAKE.lock().unwrap().as_ref().unwrap().freed, 3);
+    }
+
+    #[test]
+    fn missing_symbols_and_configuration_failures_do_not_start_operations() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_fake();
+        let missing = UpdaterBinding::new(UpdaterSymbols::default(), &bundle());
+        assert!(matches!(
+            missing.state(free, last_error),
+            Err(UpdaterError::Unavailable(_))
+        ));
+        assert!(matches!(
+            missing.shutdown(),
+            Err(UpdaterError::Unavailable(_))
+        ));
+        let mut incomplete_symbols = symbols();
+        incomplete_symbols.shutdown = None;
+        let incomplete = UpdaterBinding::new(incomplete_symbols, &bundle());
+        assert!(
+            matches!(incomplete.request(UpdaterRequest::Check, free, last_error), Err(UpdaterError::Unavailable(message)) if message.contains("updaterShutdown"))
+        );
+        assert!(FAKE.lock().unwrap().as_ref().unwrap().calls.is_empty());
+        FAKE.lock().unwrap().as_mut().unwrap().configuration_fails = true;
+        let api = UpdaterBinding::new(symbols(), &bundle());
+        assert!(
+            matches!(api.request(UpdaterRequest::Check, free, last_error), Err(UpdaterError::CoreFailure(message)) if message == "native updater error")
+        );
+        let fake = FAKE.lock().unwrap();
+        let fake = fake.as_ref().unwrap();
+        assert_eq!(fake.calls, vec!["configure"]);
+        assert!(!api.lifecycle.lock().unwrap().configured);
+    }
+
+    #[test]
+    fn shutdown_joins_core_and_next_use_reconfigures_without_implicit_requests() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_fake();
+        let api = UpdaterBinding::new(symbols(), &bundle());
+        api.state(free, last_error).unwrap();
+        api.shutdown().unwrap();
+        assert!(!api.lifecycle.lock().unwrap().configured);
+        api.state(free, last_error).unwrap();
+        api.shutdown().unwrap();
+        let fake = FAKE.lock().unwrap();
+        let fake = fake.as_ref().unwrap();
+        assert_eq!(
+            fake.calls,
+            vec![
+                "configure",
+                "state",
+                "free",
+                "shutdown",
+                "configure",
+                "state",
+                "free",
+                "shutdown"
+            ]
+        );
+        assert!(fake.requests.is_empty());
+    }
+
+    #[test]
+    fn core_drop_shuts_down_before_the_native_library_unloads() {
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct FixtureDir(PathBuf);
+        impl Drop for FixtureDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = FixtureDir(std::env::temp_dir().join(format!(
+            "electrobun-rust-updater-{}-{unique}",
+            std::process::id()
+        )));
+        fs::create_dir_all(directory.0.join("Resources")).unwrap();
+        let log = directory.0.join("calls.log");
+        let c_file = directory.0.join("core_fixture.c");
+        let library = directory.0.join(core_library_name());
+        let mut source = format!(
+            r#"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#define EB_EXPORT __declspec(dllexport)
+#define fixture_strdup _strdup
+static void record(const char *value) {{ FILE *f = _wfopen(L{log_path}, L"ab"); if (f) {{ fputs(value, f); fclose(f); }} }}
+#else
+#define EB_EXPORT __attribute__((visibility("default")))
+#define fixture_strdup strdup
+static void record(const char *value) {{ FILE *f = fopen({log_path}, "ab"); if (f) {{ fputs(value, f); fclose(f); }} }}
+#endif
+EB_EXPORT const char *electrobun_core_last_error(void) {{ return ""; }}
+EB_EXPORT void setExitOnLastWindowClosed(bool enabled) {{ (void)enabled; }}
+EB_EXPORT void setQuitRequestedHandler(void (*handler)(void)) {{ (void)handler; }}
+EB_EXPORT void stopEventLoop(void) {{ record("quit\n"); }}
+EB_EXPORT void forceExit(int code) {{ (void)code; record("force-exit\n"); }}
+EB_EXPORT void freeCoreString(char *value) {{ record("free\n"); free(value); }}
+EB_EXPORT bool updaterConfigure(const char *json) {{ (void)json; record("configure\n"); return true; }}
+EB_EXPORT char *updaterRequest(const char *json) {{ (void)json; record("request\n"); return fixture_strdup({accepted}); }}
+EB_EXPORT char *updaterGetState(void) {{ record("state\n"); return fixture_strdup({state}); }}
+EB_EXPORT char *updaterGetEvents(uint64_t after, uint32_t limit) {{ (void)after; (void)limit; return fixture_strdup({events}); }}
+EB_EXPORT void updaterShutdown(void) {{ record("shutdown\n"); }}
+#ifdef _WIN32
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {{
+    (void)instance; (void)reserved;
+    if (reason == DLL_PROCESS_DETACH) record("unload\n");
+    return TRUE;
+}}
+#else
+__attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n"); }}
+#endif
+"#,
+            log_path = json_string_literal(log.to_str().unwrap()),
+            accepted = json_string_literal(ACCEPTED),
+            state = json_string_literal(&state_json(false)),
+            events = json_string_literal(events_json())
+        );
+        // The fixture supplies inert exports for the rest of the required GUI
+        // ABI; updater and lifetime entry points above have their exact types.
+        let sdk_source = include_str!("electrobun.rs");
+        let table = sdk_source
+            .split("let symbols = Symbols {")
+            .nth(1)
+            .unwrap()
+            .split("\n        };")
+            .next()
+            .unwrap();
+        let implemented = [
+            "electrobun_core_last_error",
+            "setExitOnLastWindowClosed",
+            "setQuitRequestedHandler",
+            "stopEventLoop",
+            "forceExit",
+            "freeCoreString",
+        ];
+        for symbol in table
+            .split(".symbol(\"")
+            .skip(1)
+            .map(|part| part.split('"').next().unwrap())
+        {
+            if !implemented.contains(&symbol) {
+                source.push_str(&format!("EB_EXPORT void {symbol}(void) {{}}\n"));
+            }
+        }
+        fs::write(&c_file, source).unwrap();
+        // Pass the executable path directly so spaces work on every platform.
+        // Darwin uses the system linker: the vendored Zig linker does not run
+        // this fixture's C destructor at dlclose. Linux/Windows CI can use Zig.
+        let zig = std::env::var_os("ELECTROBUN_TEST_ZIG")
+            .filter(|_| !cfg!(target_os = "macos"));
+        let mut compiler = if let Some(zig) = zig {
+            let mut command = Command::new(zig);
+            // Keep the fixture's lifetime independent of sanitizer runtimes.
+            command.args(["cc", "-fno-sanitize=all"]);
+            if cfg!(windows) {
+                command.args([
+                    "-target",
+                    if cfg!(target_arch = "aarch64") {
+                        "aarch64-windows-gnu"
+                    } else {
+                        "x86_64-windows-gnu"
+                    },
+                ]);
+            }
+            command
+        } else {
+            Command::new("cc")
+        };
+        compiler.arg(if cfg!(target_os = "macos") {
+            "-dynamiclib"
+        } else {
+            "-shared"
+        });
+        if cfg!(unix) {
+            compiler.arg("-fPIC");
+        }
+        let compiled = compiler
+            .arg("-o")
+            .arg(&library)
+            .arg(&c_file)
+            .output()
+            .expect("cannot execute fixture C compiler; set ELECTROBUN_TEST_ZIG to a Zig executable");
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let core = Core::load_bundle(BundlePaths {
+            exe_dir: directory.0.clone(),
+            resources_dir: directory.0.join("Resources"),
+        })
+        .unwrap();
+        assert!(
+            !log.exists(),
+            "loading the SDK called an updater entry point"
+        );
+        let request = core.updater_request_apply().unwrap();
+        assert!(request.accepted);
+        let state = core.updater_state().unwrap();
+        assert!(state.approval.is_some());
+        assert!(!state.quit_ready);
+        core.updater_approve_apply("operation-1", "approval-1", false)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "configure\nrequest\nfree\nstate\nfree\nrequest\nfree\n"
+        );
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "configure\nrequest\nfree\nstate\nfree\nrequest\nfree\nshutdown\nunload\n"
+        );
+    }
+
+    #[test]
+    fn rejects_missing_fields_wrong_types_duplicate_keys_and_unsupported_schemas() {
+        for source in [
+            "{}",
+            "null",
+            "[]",
+            "{",
+            r#"{"schemaVersion":2,"accepted":true,"operationId":"id","error":null}"#,
+            r#"{"schemaVersion":1,"accepted":"true","operationId":"id","error":null}"#,
+            r#"{"schemaVersion":1,"accepted":true,"operationId":null,"error":null}"#,
+            r#"{"schemaVersion":1,"accepted":true,"operationId":"id"}"#,
+            r#"{"schemaVersion":1,"accepted":true,"operationId":"id","error":"failure"}"#,
+            r#"{"schemaVersion":1,"schemaVersion":1,"accepted":true,"operationId":"id","error":null}"#,
+        ] {
+            assert!(
+                matches!(
+                    UpdaterRequestResult::from_json(source),
+                    Err(UpdaterError::InvalidResponse(_))
+                ),
+                "{source}"
+            );
+        }
+        for source in [
+            state_json(false).replace("\"quitReady\":false", "\"quitReady\":\"false\""),
+            state_json(false).replace(
+                "\"operationState\":\"awaitingApproval\"",
+                "\"operationState\":\"quitNow\"",
+            ),
+            state_json(false).replace("\"revision\":18446744073709551615", "\"revision\":-1"),
+            state_json(false).replace("\"operations\":[", "\"operations\":{\"items\":["),
+        ] {
+            assert!(matches!(
+                UpdaterState::from_json(&source),
+                Err(UpdaterError::InvalidResponse(_))
+            ));
+        }
+        let rejection = UpdaterRequestResult::from_json(
+            r#"{"schemaVersion":1,"accepted":false,"operationId":"id","error":"stale approval"}"#,
+        );
+        assert_eq!(
+            rejection.unwrap_err(),
+            UpdaterError::Rejected {
+                operation_id: Some("id".into()),
+                message: "stale approval".into()
+            }
+        );
+        let overflow = events_json().replace("\"progress\":12.5", "\"progress\":1e999");
+        assert!(matches!(
+            UpdaterEvents::from_json(&overflow),
+            Err(UpdaterError::InvalidResponse(_))
+        ));
     }
 }
