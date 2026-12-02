@@ -346,3 +346,28 @@ describe("SDK to ElectrobunCore ABI", () => {
 		},
 	);
 });
+
+
+describe("Notification callback ABI", () => {
+	test("exposes optional macOS callbacks through portable core exports", () => {
+		for (const symbol of ["showNotificationWithOptions", "setNotificationHandler"]) {
+			expect(coreExports).toContain(symbol);
+			expect(eagerCoreDemands.typescript).toContain(symbol);
+			expect(coreOptionalWrapperSymbols).toContain(symbol);
+			expect(coreLazyWrapperSymbols).not.toContain(symbol);
+			expect(definesNativeFunction(sources.wrappers.darwin, symbol)).toBe(true);
+			expect(directWrapperCommonSymbols).not.toContain(symbol);
+		}
+	});
+});
+
+
+describe("Menu callback ownership ABI", () => {
+	test("all wrappers expose the Core dispatcher without requiring direct SDK binding", () => {
+		expect(coreOptionalWrapperSymbols).toContain("setMenuCallbackDispatcher");
+		expect(directWrapperCommonSymbols).not.toContain("setMenuCallbackDispatcher");
+		for (const source of Object.values(sources.wrappers)) {
+			expect(definesNativeFunction(source, "setMenuCallbackDispatcher")).toBe(true);
+		}
+	});
+});

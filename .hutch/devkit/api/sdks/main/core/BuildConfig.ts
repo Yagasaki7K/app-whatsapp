@@ -23,7 +23,9 @@ export type BuildConfigType = {
 	/** False for dev builds; true for stable and canary builds. */
 	isPackaged: boolean;
 	runtime?: {
+		activateOnLaunch?: boolean;
 		exitOnLastWindowClosed?: boolean;
+		rpcTransport?: "websocket" | "native";
 		[key: string]: unknown;
 	};
 };

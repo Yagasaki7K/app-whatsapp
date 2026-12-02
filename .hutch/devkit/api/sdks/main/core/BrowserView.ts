@@ -81,7 +81,7 @@ export type BrowserViewCreatedHandler = (view: BrowserView) => void;
 
 const buildConfig = BuildConfig.getSync();
 
-const defaultOptions: Partial<BrowserViewOptions> = {
+const defaultOptions: Partial<Omit<BrowserViewOptions, "rpc">> = {
 	url: null,
 	html: null,
 	preload: null,
@@ -97,7 +97,7 @@ const defaultOptions: Partial<BrowserViewOptions> = {
 };
 export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	id = 0;
-	hostWebviewId?: number;
+	hostWebviewId: number | undefined;
 	windowId!: number;
 	renderer!: "cef" | "native";
 	url: string | null = null;
@@ -122,8 +122,8 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		height: 600,
 	};
 	secretKey!: Uint8Array;
-	rpc?: T;
-	rpcHandler?: (msg: unknown) => void;
+	rpc: T | undefined;
+	rpcHandler: ((msg: unknown) => void) | undefined;
 	hostMessageSendQueue: QueuedWebviewMessage[] = [];
 	hostResponseSendQueue: QueuedWebviewMessage[] = [];
 	flushingHostMessageSendQueue: boolean = false;
@@ -337,7 +337,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	}
 
 	/**
-	 * Set the page zoom level (WebKit only, similar to browser zoom).
+	 * Set the page zoom level (similar to browser zoom).
 	 * @param zoomLevel - The zoom level (1.0 = 100%, 1.5 = 150%, etc.)
 	 */
 	setPageZoom(zoomLevel: number) {

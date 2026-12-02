@@ -5,6 +5,15 @@
 
 import type { WindowsWebView2Permission } from "./windowsPermissions";
 
+/** Values that can be embedded in an installer or supplied in install.json. */
+export type InstallerJSONValue =
+	| null
+	| boolean
+	| number
+	| string
+	| InstallerJSONValue[]
+	| { [key: string]: InstallerJSONValue };
+
 type BundlerOptions = {
 	external?: string[];
 	define?: Record<string, string>;
@@ -17,6 +26,44 @@ type BundlerOptions = {
 type ViewBundlerOptions = BundlerOptions & {
 	format?: "esm" | "cjs" | "iife";
 };
+
+type WindowsSigningOptions = {
+	/**
+	 * Override Windows SDK SignTool discovery. Relative paths resolve from the
+	 * project root. Alternatively set ELECTROBUN_WINDOWS_SIGNTOOL.
+	 */
+	signtoolPath?: string;
+	/**
+	 * RFC 3161 timestamp server. Defaults to the provider's timestamp service.
+	 * Set false only for local test certificates/offline signing tests.
+	 */
+	timestampServer?: string | false;
+};
+
+type WindowsSigningConfig = WindowsSigningOptions & (
+	| {
+			provider: "certificateStore";
+			/** SHA-1 thumbprint identifying the code-signing certificate. */
+			certificateThumbprint: string;
+			/** Windows certificate store containing the private-key identity. @default "My" */
+			certificateStore?: string;
+			/** Use LocalMachine instead of CurrentUser. @default false */
+			machineStore?: boolean;
+		}
+	| {
+			provider: "azure";
+			/** Azure Artifact Signing regional endpoint for this account. */
+			endpoint: string;
+			accountName: string;
+			certificateProfileName: string;
+			/**
+			 * Path to Azure.CodeSigning.Dlib.dll, matching SignTool's architecture.
+			 * Alternatively set ELECTROBUN_WINDOWS_SIGNING_DLIB. Authentication is
+			 * supplied by the build environment through DefaultAzureCredential.
+			 */
+			dlibPath?: string;
+		}
+);
 
 type CarrotFileActivatorConfig = {
 	baseName?: string;
@@ -103,10 +150,23 @@ export interface ElectrobunConfig {
 		 * ```
 		 */
 		fileAssociations?: Array<{
-			/** File extensions without the leading dot (e.g., ["dotlock", "json"]) */
-			ext: string[];
+			/** File extensions without the leading dot. Optional when referencing an existing uti. */
+			ext?: string[];
 			/** Human-readable name for this file type (e.g., "DotLock Document") */
 			name: string;
+			/** Existing or custom Uniform Type Identifier, e.g. "net.daringfireball.markdown". */
+			uti?: string;
+			/**
+			 * Declare metadata for a type owned by another app (imported) or your app (exported).
+			 * An explicit uti defaults to a reference only; omitting uti preserves generated exports.
+			 */
+			declaration?: "imported" | "exported";
+			/** Parent UTIs for an imported/exported declaration. @default ["public.data"] */
+			conformsTo?: string[];
+			/** MIME types for an imported/exported declaration. */
+			mimeTypes?: string[];
+			/** Launch Services handler preference. Defaults to the system's choice. */
+			rank?: "Owner" | "Default" | "Alternate" | "None";
 			/** The app's role for this file type. @default "Viewer" */
 			role?: "Editor" | "Viewer" | "Shell" | "None";
 			/**
@@ -315,7 +375,12 @@ export interface ElectrobunConfig {
 
 		/**
 		 * Files to copy directly to the build output
-		 * Key is a project source path. The value is a safe relative path inside
+		 * Key is a project source path or project-relative glob (`*`, `**`, `?`,
+		 * character classes, and `{html,css}` alternatives). A glob copies files
+		 * under the value directory, preserving paths below its literal directory
+		 * prefix. A glob matching no files fails the build. Build and artifact
+		 * output directories are excluded from glob matches.
+		 * The value is a safe relative path inside
 		 * the packaged application; absolute paths and `.` / `..` components are
 		 * rejected.
 		 */
@@ -371,6 +436,12 @@ export interface ElectrobunConfig {
 		 * macOS-specific build configuration
 		 */
 		mac?: {
+			/**
+			 * Release bundle layout. "expanded" ships the runnable app directly,
+			 * with no first-launch self-extraction. Update archives are still built.
+			 * @default "self-extracting"
+			 */
+			bundleMode?: "self-extracting" | "expanded";
 			/**
 			 * Enable code signing for macOS builds
 			 * @default false
@@ -455,6 +526,20 @@ export interface ElectrobunConfig {
 		 * Windows-specific build configuration
 		 */
 		win?: {
+			/**
+			 * Sign Windows canary/stable app binaries, wrappers, and Setup.exe.
+			 * Requires signing configuration. Dev builds skip signing.
+			 * Signing or verification failures fail the build.
+			 * @default false
+			 */
+			codesign?: boolean;
+
+			/**
+			 * Signing identity and tools. Credentials/private keys stay in the
+			 * certificate store or build environment, outside this configuration.
+			 */
+			signing?: WindowsSigningConfig;
+
 			/**
 			 * Bundle CEF (Chromium Embedded Framework) instead of using WebView2
 			 * @default false
@@ -605,10 +690,20 @@ export interface ElectrobunConfig {
 	 */
 	runtime?: {
 		/**
+		 * Default activation for newly created BrowserWindows. Explicit window activate options override it.
+		 * Set false for dev builds to keep editor focus during watch-mode relaunches. @default true
+		 */
+		activateOnLaunch?: boolean;
+		/**
 		 * Quit the application when the last BrowserWindow is closed.
 		 * @default true
 		 */
 		exitOnLastWindowClosed?: boolean;
+		/**
+		 * WebView RPC transport. "native" uses native IPC without opening a
+		 * localhost RPC listener. The default "websocket" retains native fallback.
+		 */
+		rpcTransport?: "websocket" | "native";
 
 		[key: string]: unknown;
 	};
@@ -646,6 +741,15 @@ export interface ElectrobunConfig {
 	 * Release and distribution configuration
 	 */
 	release?: {
+		/** First-run installer presentation. Installation and updates remain managed. */
+		installer?: {
+			/**
+			 * Show extraction/installation progress. Set false to suppress the Setup
+			 * window during successful installation; failures still show an error.
+			 * @default true
+			 */
+			showProgress?: boolean;
+		};
 		/** Publish and resolve releases through Electrobun Managed Deploys. */
 		managed?: {
 			appId: string;
@@ -670,6 +774,22 @@ export interface ElectrobunConfig {
 		 * @default true
 		 */
 		generatePatch?: boolean;
+		/**
+		 * Emit an additional native command-line installer for unattended installs.
+		 * It downloads the existing full update archive, verifies its checksum,
+		 * and installs without opening installer UI or launching the application.
+		 * Requires direct updates and a public HTTPS release host.
+		 */
+		headlessInstaller?: {
+			enabled: boolean;
+			/**
+			 * Public application settings embedded in the distributed installer.
+			 * Never put credentials here. Per-install settings can be passed using
+			 * --settings-file or --settings-stdin and override these defaults.
+			 * The application owns the meaning of every setting.
+			 */
+			defaults?: Record<string, InstallerJSONValue>;
+		};
 	};
 
 	/** Electrobun Insights works independently of release hosting and updates. */

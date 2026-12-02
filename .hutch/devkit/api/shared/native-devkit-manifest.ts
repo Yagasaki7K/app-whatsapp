@@ -44,6 +44,7 @@ export const ELECTROBUN_JAVASCRIPT_SDK_EXPORTS = {
 	"./main/browser-window": "api/sdks/main/entries/browser-window.ts",
 	"./main/build-config": "api/sdks/main/entries/build-config.ts",
 	"./main/context-menu": "api/sdks/main/entries/context-menu.ts",
+	"./main/dock": "api/sdks/main/entries/dock.ts",
 	"./main/events": "api/sdks/main/entries/events.ts",
 	"./main/gpu-window": "api/sdks/main/entries/gpu-window.ts",
 	"./main/insights": "api/sdks/main/entries/insights.ts",
@@ -65,6 +66,7 @@ export const ELECTROBUN_JAVASCRIPT_SDK_EXPORTS = {
 	"./bun/browser-window": "api/sdks/main/entries/browser-window.ts",
 	"./bun/build-config": "api/sdks/main/entries/build-config.ts",
 	"./bun/context-menu": "api/sdks/main/entries/context-menu.ts",
+	"./bun/dock": "api/sdks/main/entries/dock.ts",
 	"./bun/events": "api/sdks/main/entries/events.ts",
 	"./bun/gpu-window": "api/sdks/main/entries/gpu-window.ts",
 	"./bun/insights": "api/sdks/main/entries/insights.ts",
@@ -113,6 +115,8 @@ export interface NativeDevkitManifest {
 			preloadSandboxed: string;
 			launcher: string;
 			extractor: string;
+			/** Optional for older schema-v1 devkits without unattended installers. */
+			headlessInstaller?: string;
 			coreLibrary: string;
 			nativeWrapper: string;
 			nativeWrapperCef: string;
@@ -171,6 +175,7 @@ function targetRuntimeLayout(
 		preloadSandboxed: "preload-sandboxed.js",
 		launcher: `launcher${extension}`,
 		extractor: `extractor${extension}`,
+		headlessInstaller: `headless-installer${extension}`,
 		coreLibrary:
 			target.os === "macos"
 				? "libElectrobunCore.dylib"

@@ -99,7 +99,8 @@ export class ElectrobunWebviewTag extends HTMLElement {
 			return parsed;
 		} catch (error) {
 			console.error("Invalid navigation-rules attribute:", error);
-			return [];
+			// An empty list allows all navigation; invalid policy must not do that.
+			return ["^*"];
 		}
 	}
 
@@ -222,9 +223,6 @@ export class ElectrobunWebviewTag extends HTMLElement {
 				});
 			},
 			getMasks,
-			burstIntervalMs: 10,
-			baseIntervalMs: 100,
-			burstDurationMs: 50,
 		});
 		this._sync.setLastRect(initialRect);
 		this._sync.start();

@@ -13,53 +13,7 @@ import {
 	preloadScriptSandboxed,
 } from "../../../preload/.generated/compiled";
 
-// Menu data reference system to avoid serialization overhead
-const menuDataRegistry = new Map<string, any>();
-let menuDataCounter = 0;
-function storeMenuData(data: any): string {
-	const id = `menuData_${++menuDataCounter}`;
-	menuDataRegistry.set(id, data);
-	return id;
-}
-
-function getMenuData(id: string): any {
-	return menuDataRegistry.get(id);
-}
-
-function clearMenuData(id: string): void {
-	menuDataRegistry.delete(id);
-}
-
-// Shared methods for EB delimiter serialization/deserialization
-const ELECTROBUN_DELIMITER = "|EB|";
-
-function serializeMenuAction(action: string, data: any): string {
-	const dataId = storeMenuData(data);
-	return `${ELECTROBUN_DELIMITER}${dataId}|${action}`;
-}
-
-function deserializeMenuAction(encodedAction: string): {
-	action: string;
-	data: any;
-} {
-	let actualAction = encodedAction;
-	let data = undefined;
-
-	if (encodedAction.startsWith(ELECTROBUN_DELIMITER)) {
-		const parts = encodedAction.split("|");
-		if (parts.length >= 4) {
-			// ['', 'EB', 'dataId', 'actualAction', ...]
-			const dataId = parts[2]!;
-			actualAction = parts.slice(3).join("|"); // Rejoin in case action contains |
-			data = getMenuData(dataId);
-
-			// Clean up data from registry after use
-			clearMenuData(dataId);
-		}
-	}
-
-	return { action: actualAction, data };
-}
+import { createMenuActionScope, deserializeMenuAction } from "./menuActions";
 
 // todo: set up FFI, this is already in the webworker.
 
@@ -74,10 +28,14 @@ import {
 	type Pointer,
 } from "bun:ffi";
 import { parseWebviewEventBridgeMessage } from "./eventBridge";
-import { ffiCStringToString } from "./ffiCString";
+import { CStringCallbackResult, ffiCStringToString, toCString } from "./ffiCString";
+export { toCString } from "./ffiCString";
+import type { NormalizedNotificationOptions } from "../core/notificationOptions";
 import { rasterizeNativeText } from "./nativeTextBitmap";
 import { initializeInsights } from "../core/Insights";
 import { shutdownUpdater } from "./updaterNative";
+import { readRpcTransport } from "../core/RpcTransportConfig";
+import { normalizeNavigationRules } from "./navigationRules";
 
 function getElectrobunLibraryPathCandidates(fileName: string) {
 	const candidates = new Set<string>();
@@ -88,6 +46,8 @@ function getElectrobunLibraryPathCandidates(fileName: string) {
 	return Array.from(candidates);
 }
 
+const loadedLibraryPaths = new Map<string, string>();
+
 function tryDlopenCandidates<T extends Record<string, { args: FFIType[]; returns: FFIType }>>(
 	fileName: string,
 	symbols: T,
@@ -95,7 +55,9 @@ function tryDlopenCandidates<T extends Record<string, { args: FFIType[]; returns
 	let lastError: unknown = null;
 	for (const candidatePath of getElectrobunLibraryPathCandidates(fileName)) {
 		try {
-			return dlopen(candidatePath, symbols);
+			const library = dlopen(candidatePath, symbols);
+			loadedLibraryPaths.set(fileName, candidatePath);
+			return library;
 		} catch (error) {
 			lastError = error;
 		}
@@ -139,6 +101,10 @@ function ensureWebviewRuntimeConfigured() {
 		return;
 	}
 
+	const transport = readRpcTransport();
+	if (!core?.symbols.setWebviewHostTransportEnabled(transport !== "native")) {
+		throw new Error(getCoreLastError() || "Failed to select webview RPC transport");
+	}
 	const configured = core?.symbols.configureWebviewRuntime(
 		0,
 		toCString(preloadScript),
@@ -318,6 +284,10 @@ const core = (() => {
 			getWindowContentOrigin: {
 				args: [FFIType.u32, FFIType.ptr, FFIType.ptr],
 				returns: FFIType.void,
+			},
+			setWebviewHostTransportEnabled: {
+				args: [FFIType.bool],
+				returns: FFIType.bool,
 			},
 			configureWebviewRuntime: {
 				args: [
@@ -628,6 +598,14 @@ const core = (() => {
 				args: [FFIType.cstring],
 				returns: FFIType.bool,
 			},
+			showNotificationWithOptions: {
+				args: [FFIType.cstring],
+				returns: FFIType.bool,
+			},
+			setNotificationHandler: {
+				args: [FFIType.function],
+				returns: FFIType.bool,
+			},
 			showNotification: {
 				args: [
 					FFIType.cstring,
@@ -635,6 +613,10 @@ const core = (() => {
 					FFIType.cstring,
 					FFIType.bool,
 				],
+				returns: FFIType.void,
+			},
+			setGlobalShortcutCallback: {
+				args: [FFIType.function],
 				returns: FFIType.void,
 			},
 			getAllDisplays: {
@@ -709,6 +691,18 @@ const core = (() => {
 			clipboardAvailableFormats: {
 				args: [],
 				returns: FFIType.cstring,
+			},
+			setDockMenu: {
+				args: [FFIType.cstring, FFIType.function],
+				returns: FFIType.bool,
+			},
+			setDockBadge: {
+				args: [FFIType.cstring],
+				returns: FFIType.bool,
+			},
+			setDockProgress: {
+				args: [FFIType.f64],
+				returns: FFIType.bool,
 			},
 			setDockIconVisible: {
 				args: [FFIType.bool],
@@ -1167,6 +1161,24 @@ export const native = (() => {
 	}
 })();
 
+// Load this newer macOS capability independently so an older native wrapper
+// can continue using the legacy drag path without disabling the rest of FFI.
+// Use the exact wrapper already loaded above, never a different candidate.
+const darwinWindowMoveNative = (() => {
+	const nativeWrapperLoadedPath = loadedLibraryPaths.get(`libNativeWrapper.${suffix}`);
+	if (process.platform !== "darwin" || !nativeWrapperLoadedPath) return null;
+	try {
+		return dlopen(nativeWrapperLoadedPath, {
+			startWindowMoveWithEvent: {
+				args: [FFIType.ptr, FFIType.f64, FFIType.u32],
+				returns: FFIType.void,
+			},
+		});
+	} catch {
+		return null;
+	}
+})();
+
 export const hasFFI = native !== null && core !== null;
 
 // Defer until the module graph is initialized. Insights performs HTTP on its
@@ -1290,8 +1302,8 @@ type DarwinNativeWrapperSymbols = {
 	setWGPUPointerHandler: (handler: Pointer | null) => void;
 	setWGPUKeyHandler: (handler: Pointer | null) => void;
 	uiMeasureText: (
-		text: CString,
-		fontName: CString,
+		text: ReturnType<typeof toCString>,
+		fontName: ReturnType<typeof toCString>,
 		size: number,
 		width: Pointer,
 		height: Pointer,
@@ -2001,6 +2013,7 @@ const _ffiImpl = {
 				startPassthrough,
 				spellCheck,
 			} = params;
+			const navigationRules = normalizeNavigationRules(params.navigationRules);
 			ensureWebviewRuntimeConfigured();
 			core_.symbols.setNextWebviewAllowedProtocols(
 				allowedProtocols.views,
@@ -2011,7 +2024,8 @@ const _ffiImpl = {
 				windowId,
 				hostWebviewId || 0,
 				toCString(renderer),
-				toCString(url || ""),
+				// Install initial restrictions before starting the first navigation.
+				toCString(navigationRules === null ? url || "" : ""),
 				x,
 				y,
 				width,
@@ -2034,6 +2048,10 @@ const _ffiImpl = {
 
 			if (!webviewId) {
 				throw getCoreLastError() || "Failed to create webview";
+			}
+			if (navigationRules !== null) {
+				core_.symbols.setWebviewNavigationRules(webviewId, toCString(navigationRules));
+				if (url) core_.symbols.loadURLInWebView(webviewId, toCString(url));
 			}
 
 			return webviewId;
@@ -2377,19 +2395,28 @@ const _ffiImpl = {
 			const { path } = params;
 			return core_.symbols.openPath(toCString(path));
 		},
-		showNotification: (params: {
-			title: string;
-			body?: string;
-			subtitle?: string;
-			silent?: boolean;
-		}): void => {
-			const { title, body = "", subtitle = "", silent = false } = params;
+		showNotification: (params: NormalizedNotificationOptions): void => {
+			if (process.platform === "darwin") {
+				if (!core_.symbols.showNotificationWithOptions(toCString(JSON.stringify(params)))) {
+					throw new Error("Native notification request was not accepted");
+				}
+				return;
+			}
+			// Existing platform implementations retain their basic delivery behavior;
+			// metadata callbacks and foreground policy are currently macOS-only.
 			core_.symbols.showNotification(
-				toCString(title),
-				toCString(body),
-				toCString(subtitle),
-				silent,
+				toCString(params.title), toCString(params.body),
+				toCString(params.subtitle), params.silent,
 			);
+		},
+		setDockMenu: (params: { menuConfig: string }): boolean => {
+			return core_.symbols.setDockMenu(toCString(params.menuConfig), dockMenuHandler);
+		},
+		setDockBadge: (params: { label: string }): boolean => {
+			return core_.symbols.setDockBadge(toCString(params.label));
+		},
+		setDockProgress: (params: { progress: number }): boolean => {
+			return core_.symbols.setDockProgress(params.progress);
 		},
 		setDockIconVisible: (params: { visible: boolean }): void => {
 			core_.symbols.setDockIconVisible(params.visible);
@@ -2509,10 +2536,7 @@ const _ffiImpl = {
 	},
 	// Internal functions for menu data management
 	internal: {
-		storeMenuData,
-		getMenuData,
-		clearMenuData,
-		serializeMenuAction,
+		createMenuActionScope,
 		deserializeMenuAction,
 	},
 };
@@ -3003,6 +3027,7 @@ const windowKeyCallback = new JSCallback(
 	},
 );
 
+const mimeTypeCallbackResult = new CStringCallbackResult();
 const getMimeType = new JSCallback(
 	(filePath) => {
 		const _filePath = ffiCStringToString(filePath);
@@ -3012,7 +3037,7 @@ const getMimeType = new JSCallback(
 		// otherwise it can break. eg: for html with text/javascript;charset=utf-8 browsers
 		// will tend to render the code/text instead of interpreting the html.
 
-		return toCString(mimeType.split(";")[0]!);
+		return mimeTypeCallbackResult.toPointer(mimeType.split(";")[0]!);
 	},
 	{
 		args: [FFIType.cstring],
@@ -3021,11 +3046,12 @@ const getMimeType = new JSCallback(
 	},
 );
 
+const htmlCallbackResult = new CStringCallbackResult();
 const getHTMLForWebviewSync = new JSCallback(
 	(webviewId) => {
 		const webview = BrowserView.ensureWrapped(webviewId);
 
-		return toCString(webview?.html || "");
+		return htmlCallbackResult.toPointer(webview?.html || "");
 	},
 	{
 		args: [FFIType.u32],
@@ -3080,13 +3106,28 @@ if (native) {
 
 	const globalShortcutCallback = new JSCallback(
 		(acceleratorPtr) => {
-			const accelerator = ffiCStringToString(acceleratorPtr);
+			const accelerator = readOwnedRuntimeCallbackPayload(acceleratorPtr);
 			const handler = globalShortcutHandlers.get(accelerator);
 			if (handler) handler();
 		},
-		{ args: [FFIType.cstring], returns: "void", threadsafe: true },
+		{ args: [FFIType.ptr], returns: "void", threadsafe: true },
 	);
-	native_.symbols.setGlobalShortcutCallback(globalShortcutCallback);
+	core_.symbols.setGlobalShortcutCallback(globalShortcutCallback);
+}
+
+// Keep this callback rooted for the process lifetime. Core owns its payload
+// until readOwnedRuntimeCallbackPayload releases it on the runtime thread.
+const notificationCallback = new JSCallback(
+	(_id, messagePointer) => {
+		const json = readOwnedRuntimeCallbackPayload(messagePointer);
+		const data = JSON.parse(json);
+		if (typeof data.id !== "string" || typeof data.actionIdentifier !== "string") return;
+		electrobunEventEmitter.emitEvent(electrobunEventEmitter.events.app.notificationClicked(data));
+	},
+	{ args: [FFIType.u32, FFIType.ptr], returns: "void", threadsafe: true },
+);
+if (native && process.platform === "darwin") {
+	core_.symbols.setNotificationHandler(notificationCallback);
 }
 
 // GlobalShortcut module for external use
@@ -3363,6 +3404,8 @@ class SessionInstance {
 
 	/**
 	 * Clear storage data for this session
+	 * Windows WebView2 does not support clearing only sessionStorage; that type
+	 * is ignored. Other requested types are still cleared. Use 'all' for a full reset.
 	 * @param types - Array of storage types to clear, or 'all' to clear everything
 	 */
 	clearStorageData(types: StorageType[] | "all" = "all"): void {
@@ -3645,10 +3688,11 @@ const trayItemHandler = new JSCallback(
 		try {
 			// Note: Some invisible character that doesn't appear in .length
 			// is causing issues
-			const actionString = ffiCStringToString(action).trim();
+			const actionString = readOwnedRuntimeCallbackPayload(action).trim();
 
 			// Use shared deserialization method
-			const { action: actualAction, data } = deserializeMenuAction(actionString);
+			const { action: actualAction, data, stale } = deserializeMenuAction(actionString);
+			if (stale) return;
 
 			const event = electrobunEventEmitter.events.tray.trayClicked({
 				id,
@@ -3665,7 +3709,7 @@ const trayItemHandler = new JSCallback(
 		}
 	},
 	{
-		args: [FFIType.u32, FFIType.cstring],
+		args: [FFIType.u32, FFIType.ptr],
 		returns: FFIType.void,
 		threadsafe: true,
 	},
@@ -3673,64 +3717,72 @@ const trayItemHandler = new JSCallback(
 
 const applicationMenuHandler = new JSCallback(
 	(id, action) => {
-		const actionString = ffiCStringToString(action);
+		try {
+			const actionString = readOwnedRuntimeCallbackPayload(action);
 
-		// Use shared deserialization method
-		const { action: actualAction, data } = deserializeMenuAction(actionString);
+			// Use shared deserialization method
+			const { action: actualAction, data, stale } = deserializeMenuAction(actionString);
+			if (stale) return;
 
-		const event = electrobunEventEmitter.events.app.applicationMenuClicked({
-			id,
-			action: actualAction,
-			data, // Always include data property (undefined if no data)
-		});
+			const event = electrobunEventEmitter.events.app.applicationMenuClicked({
+				id,
+				action: actualAction,
+				data, // Always include data property (undefined if no data)
+			});
 
-		// global event
-		electrobunEventEmitter.emitEvent(event);
+			// global event
+			electrobunEventEmitter.emitEvent(event);
+		} catch (error) {
+			console.error("error in applicationMenuHandler:", error);
+		}
 	},
 	{
-		args: [FFIType.u32, FFIType.cstring],
+		args: [FFIType.u32, FFIType.ptr],
 		returns: FFIType.void,
 		threadsafe: true,
 	},
+);
+
+const dockMenuHandler = new JSCallback(
+	(_id, action) => {
+		try {
+			const { action: actualAction, data, stale } = deserializeMenuAction(readOwnedRuntimeCallbackPayload(action));
+			if (stale) return;
+			const event = electrobunEventEmitter.events.app.dockMenuClicked({ action: actualAction, data });
+			electrobunEventEmitter.emitEvent(event);
+		} catch (error) {
+			// Exceptions cannot unwind through AppKit's native menu callback.
+			console.error("error in dockMenuHandler:", error);
+		}
+	},
+	{ args: [FFIType.u32, FFIType.ptr], returns: FFIType.void, threadsafe: true },
 );
 
 const contextMenuHandler = new JSCallback(
 	(_id, action) => {
-		const actionString = ffiCStringToString(action);
+		try {
+			const actionString = readOwnedRuntimeCallbackPayload(action);
 
-		// Use shared deserialization method
-		const { action: actualAction, data } = deserializeMenuAction(actionString);
+			// Use shared deserialization method
+			const { action: actualAction, data, stale } = deserializeMenuAction(actionString);
+			if (stale) return;
 
-		const event = electrobunEventEmitter.events.app.contextMenuClicked({
-			action: actualAction,
-			data, // Always include data property (undefined if no data)
-		});
+			const event = electrobunEventEmitter.events.app.contextMenuClicked({
+				action: actualAction,
+				data, // Always include data property (undefined if no data)
+			});
 
-		electrobunEventEmitter.emitEvent(event);
+			electrobunEventEmitter.emitEvent(event);
+		} catch (error) {
+			console.error("error in contextMenuHandler:", error);
+		}
 	},
 	{
-		args: [FFIType.u32, FFIType.cstring],
+		args: [FFIType.u32, FFIType.ptr],
 		returns: FFIType.void,
 		threadsafe: true,
 	},
 );
-
-// Note: When passed over FFI JS will GC the buffer/pointer. Make sure to use strdup() or something
-// on the c side to duplicate the string so objc/c++ gc can own it
-export function toCString(
-	jsString: string,
-	addNullTerminator: boolean = true,
-): CString {
-	let appendWith = "";
-
-	if (addNullTerminator && !jsString.endsWith("\0")) {
-		appendWith = "\0";
-	}
-	const buff = Buffer.from(jsString + appendWith, "utf8");
-
-	// @ts-ignore - This is valid in Bun
-	return ptr(buff);
-}
 
 type WebviewTagInitParams = {
 	url: string | null;
@@ -3741,7 +3793,7 @@ type WebviewTagInitParams = {
 	frame: { x: number; y: number; width: number; height: number };
 	hostWebviewId: number;
 	windowId: number;
-	navigationRules: string | null;
+	navigationRules: string | string[] | null;
 	sandbox: boolean;
 	transparent: boolean;
 	passthrough: boolean;
@@ -3786,7 +3838,7 @@ export const internalRpcHandlers = {
 				autoResize: false,
 				windowId,
 				renderer, //: "cef",
-				navigationRules,
+				navigationRules: normalizeNavigationRules(navigationRules),
 				sandbox,
 				startTransparent: transparent,
 				startPassthrough: passthrough,
@@ -3928,9 +3980,22 @@ export const internalRpcHandlers = {
 			}
 			webview.remove();
 		},
-		startWindowMove: (params: { id: number }) => {
+		startWindowMove: (params: {
+			id: number;
+			mouseDownTimestamp?: number;
+			clickCount?: number;
+		}) => {
 			const windowPtr = getWindowPtr(params.id);
 			if (!windowPtr) return;
+			const { mouseDownTimestamp, clickCount } = params;
+			const startWithEvent = darwinWindowMoveNative?.symbols.startWindowMoveWithEvent;
+			if (startWithEvent && typeof mouseDownTimestamp === "number" &&
+				Number.isFinite(mouseDownTimestamp) && mouseDownTimestamp > 0 &&
+				typeof clickCount === "number" && Number.isInteger(clickCount) &&
+				clickCount > 0 && clickCount <= 0xffffffff) {
+				startWithEvent(windowPtr, mouseDownTimestamp, clickCount);
+				return;
+			}
 			native_.symbols.startWindowMove(windowPtr);
 		},
 		stopWindowMove: (_params: unknown) => {

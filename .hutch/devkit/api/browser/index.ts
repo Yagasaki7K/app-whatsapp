@@ -14,10 +14,9 @@ import {
 } from "./webviewtag";
 import { type WgpuTagElement, type WgpuEventTypes } from "./wgputag";
 import "./global.d.ts";
+import { canQueueHostSocketPacket, HOST_SOCKET_PAYLOAD_LIMIT } from "./hostSocketLimits";
 
 const WEBVIEW_ID = window.__electrobunWebviewId;
-const HOST_SOCKET_PORT =
-	window.__electrobunHostSocketPort ?? window.__electrobunRpcSocketPort;
 
 type QueuedHostMessage = {
 	message: string;
@@ -75,15 +74,17 @@ class Electroview<T extends RPCWithTransport> {
 	}
 
 	initSocketToHost() {
-		// Skip native socket when running in a remote browser (no port/webview ID)
-		if (!HOST_SOCKET_PORT || !WEBVIEW_ID) {
+		const hostSocketPort = window.__electrobunHostSocketPort ?? window.__electrobunRpcSocketPort;
+		// Native-only RPC publishes port 0; remote browsers have no port/view ID.
+		if (!hostSocketPort || !WEBVIEW_ID || !window.__electrobunHostSocketToken) {
 			return;
 		}
 
 		// Note: Using ws:// for loopback is intentional - all RPC messages are
 		// encrypted with per-webview AES-GCM keys, making TLS redundant
 		const socket = new WebSocket(
-			`ws://127.0.0.1:${HOST_SOCKET_PORT}/socket?webviewId=${WEBVIEW_ID}`,
+			`ws://127.0.0.1:${hostSocketPort}/socket?webviewId=${WEBVIEW_ID}`,
+			`electrobun-rpc.${window.__electrobunHostSocketToken}`,
 		);
 
 		this.hostSocket = socket;
@@ -221,8 +222,13 @@ class Electroview<T extends RPCWithTransport> {
 		}
 
 		try {
+			const socket = this.hostSocket!;
+			// Avoid encrypting a packet already too large for the wire budget.
+			if (msg.length > HOST_SOCKET_PAYLOAD_LIMIT) return false;
 			if (window.__electrobunPlaintextHostSocket) {
-				this.hostSocket!.send(msg);
+				const plaintextBytes = new TextEncoder().encode(msg).byteLength;
+				if (!canQueueHostSocketPacket(plaintextBytes, socket.bufferedAmount)) return false;
+				socket.send(msg);
 				return true;
 			}
 			const { encryptedData, iv, tag } =
@@ -234,7 +240,11 @@ class Electroview<T extends RPCWithTransport> {
 				tag: tag,
 			};
 			const encryptedPacketString = JSON.stringify(encryptedPacket);
-			this.hostSocket!.send(encryptedPacketString);
+			// Encryption is asynchronous: a navigation/close may have replaced the
+			// socket while it was running. Only send to the original live socket.
+			if (socket !== this.hostSocket || !this.canSendToHostSocket() ||
+				!canQueueHostSocketPacket(encryptedPacketString.length, socket.bufferedAmount)) return false;
+			socket.send(encryptedPacketString);
 			return true;
 		} catch (error) {
 			console.error("Error sending message to host via socket:", error);
